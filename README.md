@@ -1,0 +1,91 @@
+# Book Reader
+
+A quiet, fast desktop reader for books and PDFs, written in Rust with
+[egui](https://github.com/emilk/egui). Windows first.
+
+- **Formats:** PDF (via PDFium), EPUB 2/3, FB2 and `.fb2.zip`/`.fbz`, MOBI/AZW/AZW3 (no DRM), HTML, TXT
+  (UTF-8, UTF-16 and legacy encodings such as windows-1251 are detected).
+- **Keyboard first, mouse friendly:** zathura/vim keys, and every action is also a visible control.
+  At rest you see only the page; move the mouse to the top edge and the controls fade in as a
+  floating island, to the bottom edge for the status line and position scrubber (Ctrl+N keeps the
+  status line visible).
+- **Covers:** the library shows each book's cover: the EPUB cover image, FB2 coverpage, a
+  picture the book opens with, or a PDF's first page (thumbnails cached in the config folder).
+- **Remembers your place** in every book. Books you open from inside the app go on the
+  library shelf; books opened by double-clicking in Explorer are not added unless you enable
+  it (your place is remembered either way).
+- **Pages or scrolling:** books open in pages by default and PDFs scroll; switch either with `p`.
+  On a wide window you get a two-page spread (books narrow their column a little for it;
+  PDFs show the cover alone, then 2–3, 4–5, …). Page turns slide in quickly.
+- **Your look:** the window is always dark; the page is white or dark (Ctrl+R).
+  Books: any installed font, size, line spacing, column width, justification.
+  PDFs: per page-colour filters (recolor with your own ink/paper colours, invert keeping image
+  colours, invert, sepia, grayscale) plus brightness and contrast.
+
+## Build
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\fetch-pdfium.ps1   # downloads pdfium.dll into vendor\pdfium
+cargo run --release -- "C:\path\to\book.epub"
+```
+
+`build.rs` copies `vendor/pdfium/pdfium.dll` next to the executable. When shipping, keep
+`pdfium.dll` in the same folder as `book-reader.exe`. Without it everything except PDF works.
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| `j` `k` `↓` `↑` | scroll (smooth; counts work: `5j`) |
+| `Space` `Shift+Space`, `J` `K`, `Ctrl+F` `Ctrl+B` | next / previous page |
+| `Ctrl+D` `Ctrl+U` | half page down / up |
+| `gg` `G`, `42G` `:42` | start, end, page 42 (PDF) or 42 % (books) |
+| `]]` `[[` | next / previous chapter |
+| `Tab` | contents |
+| `/` `?` `n` `N` | search forward / backward, next, previous |
+| `ma` `'a` `''` | set mark *a*, jump to it, jump back |
+| drag, double/triple-click, `Ctrl+C` `y` | select text (word, paragraph or PDF line), copy it |
+| `v` / `V`, then `h j k l w b 0 $ { } o`, `y` | visual mode: select with the keyboard (`V` starts with the whole paragraph / line), `y` copies |
+| `+` `-` `Ctrl+wheel` | zoom (PDF) or text size (books) |
+| `s` `a` `h` `l` | fit width, fit page, scroll sideways (PDF) |
+| `Ctrl+R` | white / dark page |
+| `p`, `d` | pages or scrolling, two pages side by side |
+| `o` `Ctrl+O`, `b`, `Ctrl+,` | open a file, library, settings |
+| `Ctrl+N`, `F11`, `F1` | always show status line, full screen, key help |
+| `q` | quit |
+
+Commands (`:`): `open [path]`, `set fontsize 20`, `set font Georgia`, `set width 70`,
+`set spacing 1.8`, `set layout pages|scroll`, `set twopages` / `notwopages`, `set justify` / `nojustify`, `set pdf-filter recolor|keep-colors|invert|sepia|grayscale|off`,
+`set zoom width|page|150`, `dark`, `white`, `toc`, `library`, `settings`, `register`, `help`, `q`.
+
+In page mode `j`/`k`, arrows, Space and the wheel (one notch, one page) turn pages.
+Ctrl+wheel changes the text size by about one point per notch.
+Selecting: drag over text in books and PDFs; double-click selects a word, triple-click a
+paragraph (a line in PDFs); right-click the selection to copy or search for it. In PDFs a drag
+that starts off the text, or with the middle button, pans instead.
+Mouse: wheel scrolls, Ctrl+wheel zooms, drag pans PDFs, click the left/right edge of the page
+to turn pages and the centre to keep the controls visible. The scrubber in the status bar
+jumps anywhere in the book.
+
+## Explorer integration
+
+Settings › *Library, startup and keys* › **Add to Explorer's “Open with” menu** (or `:register`)
+registers the reader for the supported extensions under `HKEY_CURRENT_USER` (no admin rights).
+Windows then lets you pick it as the default app in *Settings › Apps › Default apps*.
+
+## Where things are stored
+
+`%APPDATA%\BookReader\config\`: `settings.toml`, `library.json`, `window.json` (window size,
+position and maximized state) and `covers\` (library thumbnails).
+
+The app always starts on the library; a book opens straight away only when it was passed to the
+app (double-clicked in Explorer, “Open with”, or given on the command line).
+Set `BOOK_READER_CONFIG_DIR` to use another folder (handy for testing).
+
+## Development
+
+`cargo test` runs the parser, key-handling, filter and layout tests.
+`BOOK_READER_SCRIPT=":o C:\book.epub;pin;Tab"` runs keys/commands after start-up and
+`BOOK_READER_SCREENSHOT=out.png` saves a screenshot and quits.
+
+Design notes live in `PRODUCT.md` and `.impeccable/`.

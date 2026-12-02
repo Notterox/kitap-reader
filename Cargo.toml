@@ -1,0 +1,37 @@
+[package]
+name = "book-reader"
+version = "0.1.0"
+edition = "2024"
+description = "A keyboard-driven (vim-style) and mouse-friendly e-book and PDF reader"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chardetng = "1.0.0"
+directories = "6.0.0"
+eframe = "0.38.0"
+egui = "0.38.0"
+encoding_rs = "0.8.44"
+env_logger = "0.11.12"
+fontdb = "0.24.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+log = "0.4.35"
+mobi = "0.8.0"
+pdfium-render = "0.9.6"
+rfd = "0.18.0"
+roxmltree = "0.21.2"
+scraper = "0.29.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_Graphics_Gdi"] }
+winreg = "0.56.0"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
