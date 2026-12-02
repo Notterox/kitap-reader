@@ -47,6 +47,30 @@ impl ViewLayout {
     }
 }
 
+/// Animation when a page is turned in paged mode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PageTurn {
+    /// The page folds over like a paper page.
+    #[default]
+    Curl,
+    /// The spread slides sideways.
+    Slide,
+    /// No animation.
+    Instant,
+}
+
+impl PageTurn {
+    pub const ALL: [PageTurn; 3] = [PageTurn::Curl, PageTurn::Slide, PageTurn::Instant];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PageTurn::Curl => "Curl",
+            PageTurn::Slide => "Slide",
+            PageTurn::Instant => "None",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -113,6 +137,8 @@ pub struct AppSettings {
     pub custom_title_bar: bool,
     /// In paged mode, show two pages side by side when the window is wide enough.
     pub two_pages: bool,
+    /// Page turn animation in paged mode.
+    pub page_turn: PageTurn,
 }
 
 impl Default for Settings {
@@ -159,6 +185,7 @@ impl Default for AppSettings {
             smooth_scroll: true,
             custom_title_bar: true,
             two_pages: true,
+            page_turn: PageTurn::Curl,
         }
     }
 }

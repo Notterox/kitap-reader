@@ -6,6 +6,7 @@ mod assoc;
 mod book;
 mod config;
 mod covers;
+mod curl;
 mod filters;
 mod fonts;
 mod icons;

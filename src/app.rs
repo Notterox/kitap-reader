@@ -12,7 +12,7 @@ use egui::{
 };
 
 use crate::book::{self, Format, TocEntry};
-use crate::config::{Settings, ViewLayout, ZoomMode};
+use crate::config::{PageTurn, Settings, ViewLayout, ZoomMode};
 use crate::filters::FilterMode;
 use crate::fonts::{self, FontManager};
 use crate::icons::{self, Icon};
@@ -717,6 +717,12 @@ impl App {
             }
             ("twopages", _) => self.settings.app.two_pages = true,
             ("notwopages", _) => self.settings.app.two_pages = false,
+            ("turn" | "pageturn", _) => match value {
+                "curl" => self.settings.app.page_turn = PageTurn::Curl,
+                "slide" => self.settings.app.page_turn = PageTurn::Slide,
+                "none" | "off" | "instant" => self.settings.app.page_turn = PageTurn::Instant,
+                _ => self.error(ctx, "turn: curl, slide or none"),
+            },
             ("statusbar", _) => self.settings.app.status_always = true,
             ("nostatusbar", _) => self.settings.app.status_always = false,
             ("pdf-filter" | "filter" | "recolor", _) => {
@@ -1606,6 +1612,12 @@ impl App {
             layout_choice(ui, "pdf-layout", &mut self.settings.pdf.layout);
         });
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Turn  ").color(theme::TEXT2));
+            ui.add_space(8.0);
+            turn_choice(ui, &mut self.settings.app.page_turn);
+        });
+        ui.add_space(4.0);
         ui.checkbox(&mut self.settings.app.two_pages, "Two pages side by side when the window is wide (d)");
         ui.add_space(18.0);
 
@@ -2160,6 +2172,27 @@ fn segmented(ui: &mut egui::Ui, id: &str, value: &mut f32, options: &[(&str, f32
                         .min_size(vec2(w, 28.0));
                     if ui.add(b).clicked() {
                         *value = *v;
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn turn_choice(ui: &mut egui::Ui, value: &mut PageTurn) {
+    Frame::NONE.fill(theme::RAISED).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(3)).show(ui, |ui| {
+        ui.push_id("page-turn", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for v in PageTurn::ALL {
+                    let on = *value == v;
+                    let b = egui::Button::new(RichText::new(v.label()).color(if on { Color32::WHITE } else { theme::TEXT2 }))
+                        .fill(if on { theme::ACTIVE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(72.0, 28.0));
+                    if ui.add(b).clicked() {
+                        *value = v;
                     }
                 }
             });

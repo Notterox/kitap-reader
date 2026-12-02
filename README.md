@@ -55,7 +55,7 @@ cargo run --release -- "C:\path\to\book.epub"
 | `q` | quit |
 
 Commands (`:`): `open [path]`, `set fontsize 20`, `set font Georgia`, `set width 70`,
-`set spacing 1.8`, `set layout pages|scroll`, `set twopages` / `notwopages`, `set justify` / `nojustify`, `set pdf-filter recolor|keep-colors|invert|sepia|grayscale|off`,
+`set spacing 1.8`, `set layout pages|scroll`, `set twopages` / `notwopages`, `set turn curl|slide|none`, `set justify` / `nojustify`, `set pdf-filter recolor|keep-colors|invert|sepia|grayscale|off`,
 `set zoom width|page|150`, `dark`, `white`, `toc`, `library`, `settings`, `register`, `help`, `q`.
 
 In page mode `j`/`k`, arrows, Space and the wheel (one notch, one page) turn pages.
@@ -66,6 +66,12 @@ that starts off the text, or with the middle button, pans instead.
 Mouse: wheel scrolls, Ctrl+wheel zooms, drag pans PDFs, click the left/right edge of the page
 to turn pages and the centre to keep the controls visible. The scrubber in the status bar
 jumps anywhere in the book.
+
+Page turns (paged layout) curl like paper by default (`set turn curl|slide|none`, or
+Reading settings › Layout › Turn). With the curl, grab a page by its outer edge and drag it
+over: the corner follows the mouse; let go past a third of the way (or flick) to turn, or
+earlier to let it fall back. The right page's edge turns forward, the left edge turns back,
+and the corner lifts a little when the mouse comes near it.
 
 ## Explorer integration
 

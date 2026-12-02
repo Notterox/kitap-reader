@@ -11,7 +11,7 @@ use egui::{Color32, ColorImage, Rect, Sense, Stroke, TextureHandle, TextureOptio
 use pdfium_render::prelude::*;
 
 use crate::book::TocEntry;
-use crate::config::{Settings, ZoomMode};
+use crate::config::{PageTurn, Settings, ZoomMode};
 use crate::filters::PdfFilter;
 use crate::keys::{Action, CaretMove};
 use crate::library::Position;
@@ -457,6 +457,12 @@ pub struct PdfView {
     turn: i32,
     wheel: crate::input::WheelPager,
     slide: Option<(usize, f32, f64)>,
+    /// A page held by the mouse (page-curl mode); the target is the spread start.
+    grab: Option<crate::curl::Grab<usize>>,
+    /// Corner under the mouse, lifted a little: (forward, top).
+    peek: Option<(bool, bool)>,
+    /// Page rects of the spread drawn last frame (for grabbing).
+    sheets: Vec<Rect>,
     // Text layer and selection.
     text: HashMap<usize, std::sync::Arc<Vec<PdfChar>>>,
     text_requested: HashSet<usize>,
@@ -514,6 +520,9 @@ impl PdfView {
             turn: 0,
             wheel: Default::default(),
             slide: None,
+            grab: None,
+            peek: None,
+            sheets: Vec::new(),
             text: HashMap::new(),
             text_requested: HashSet::new(),
             painted: Vec::new(),
@@ -1428,6 +1437,22 @@ impl PdfView {
         true
     }
 
+    /// Start of the spread one turn away, if it has the same page layout as
+    /// the current one (the curl can't fold a lone cover into a pair).
+    fn curl_neighbor(&mut self, forward: bool) -> Option<usize> {
+        let (here, pan) = (self.current_page, self.pan);
+        let moved = self.turn_page(forward);
+        let there = self.current_page;
+        (self.current_page, self.pan) = (here, pan);
+        let (a, b) = (self.spread_pages(here), self.spread_pages(there));
+        let same = a.len() == b.len()
+            && a.iter().zip(&b).all(|(&x, &y)| {
+                let (sx, sy) = (self.info.page_sizes[x], self.info.page_sizes[y]);
+                (sx[0] - sy[0]).abs() < 0.5 && (sx[1] - sy[1]).abs() < 0.5
+            });
+        (moved && same).then_some(there)
+    }
+
     fn spread_scale(&self, pages: &[usize], view: Vec2) -> f32 {
         let m = 16.0;
         let gap = 6.0 * (pages.len() as f32 - 1.0);
@@ -1441,9 +1466,10 @@ impl PdfView {
         }
     }
 
-    /// Draws the spread starting at `start`, shifted by `x_off`; returns its size.
+    /// Draws the spread starting at `start`, shifted by `x_off`; returns the
+    /// page rects, left to right.
     #[allow(clippy::too_many_arguments)]
-    fn draw_spread(&mut self, painter: &egui::Painter, service: &PdfService, rect: Rect, start: usize, x_off: f32, ppp: f32) -> Vec2 {
+    fn draw_spread(&mut self, painter: &egui::Painter, service: &PdfService, rect: Rect, start: usize, x_off: f32, ppp: f32) -> Vec<Rect> {
         let pages = self.spread_pages(start);
         let scale = self.spread_scale(&pages, rect.size());
         let sizes: Vec<Vec2> = pages.iter().map(|&p| vec2(self.info.page_sizes[p][0], self.info.page_sizes[p][1]) * scale).collect();
@@ -1453,12 +1479,14 @@ impl PdfView {
         let origin = pos2(origin.x, if total.y > rect.height() { rect.top() + 16.0 - self.pan.y } else { origin.y });
         let visible = (pages[0], *pages.last().unwrap());
         let mut x = origin.x;
+        let mut rects = Vec::with_capacity(pages.len());
         for (i, &p) in pages.iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, origin.y + (total.y - sizes[i].y) / 2.0), sizes[i].round());
             self.draw_page(painter, service, p, r, scale, ppp, visible);
+            rects.push(r);
             x += sizes[i].x + gap;
         }
-        total
+        rects
     }
 
     fn ui_paged(&mut self, ui: &mut egui::Ui, rect: Rect, resp: egui::Response, service: &PdfService, settings: &Settings, mut events: ViewEvents) -> ViewEvents {
@@ -1494,7 +1522,54 @@ impl PdfView {
             pages.iter().map(|&p| self.info.page_sizes[p][1]).fold(0.0, f32::max) * scale,
         );
         let room = ((content - rect.size()) / 2.0 + vec2(16.0, 16.0)).max(Vec2::ZERO);
-        if resp.hovered() || resp.dragged() {
+
+        // Page curl: the outer edge strips can be grabbed and dragged.
+        let curl_on = settings.app.page_turn == PageTurn::Curl;
+        let sheets = std::mem::take(&mut self.sheets);
+        if curl_on && !sheets.is_empty() {
+            let ctx = ui.ctx().clone();
+            let mut grab = self.grab.take();
+            let (hovered, enabled) = (resp.hovered(), self.input_enabled);
+            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, |f| self.curl_neighbor(f));
+            self.grab = grab;
+            match event {
+                crate::curl::GrabEvent::Tap(forward) if settings.text.click_to_turn => self.turn += if forward { 1 } else { -1 },
+                crate::curl::GrabEvent::Done(start) => {
+                    self.current_page = start;
+                    self.pan = Vec2::ZERO;
+                }
+                _ => {}
+            }
+            let hover = if hovered && self.grab.is_none() { ui.input(|i| i.pointer.hover_pos()) } else { None };
+            match &self.grab {
+                Some(g) if g.active() => {
+                    self.slide = None;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                Some(_) => {}
+                None => {
+                    if hover.and_then(|p| crate::curl::grab_zone(&sheets, p)).is_some() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if let Some(c) = hover.and_then(|p| crate::curl::corner_zone(&sheets, p)) {
+                        self.peek = Some(c);
+                    }
+                }
+            }
+        } else if !curl_on {
+            self.grab = None;
+        }
+        let peeking = curl_on && self.grab.is_none() && self.peek.is_some() && resp.hovered() && {
+            let hover = ui.input(|i| i.pointer.hover_pos());
+            hover.and_then(|p| crate::curl::corner_zone(&sheets, p)) == self.peek
+        };
+        let peek_amount = ui.ctx().animate_bool_with_time(resp.id.with("curl-peek"), peeking, 0.15);
+        if peek_amount == 0.0 && !peeking {
+            self.peek = None;
+        }
+        let held = self.grab.is_some();
+
+        if (resp.hovered() || resp.dragged()) && !held {
             let (delta, raw, zoom, now) = ui.input(|i| (i.smooth_scroll_delta, crate::input::raw_wheel(i), i.zoom_delta(), i.time));
             if zoom != 1.0 {
                 self.page_zoom = ZoomMode::Custom((scale * zoom / PT_TO_SCREEN).clamp(0.25, 5.0));
@@ -1507,10 +1582,12 @@ impl PdfView {
         self.view_rect = rect;
         self.process_visual(service);
         let mut tap = None;
-        match self.pointer_input(ui, &resp, rect, settings, 0.25, &mut events) {
-            Some(Ok(d)) => self.pan -= d,
-            Some(Err(t)) => tap = Some(t),
-            None => {}
+        if !held {
+            match self.pointer_input(ui, &resp, rect, settings, 0.25, &mut events) {
+                Some(Ok(d)) => self.pan -= d,
+                Some(Err(t)) => tap = Some(t),
+                None => {}
+            }
         }
         self.painted.clear();
         self.pan = self.pan.clamp(-room, room);
@@ -1521,7 +1598,7 @@ impl PdfView {
             None => {}
         }
         let now = ui.input(|i| i.time);
-        if self.turn != 0 {
+        if self.turn != 0 && !held {
             let from = self.current_page;
             let forward = self.turn > 0;
             let mut moved = false;
@@ -1529,27 +1606,98 @@ impl PdfView {
                 moved |= self.turn_page(forward);
             }
             self.turn = 0;
-            if moved && settings.app.smooth_scroll {
+            if moved && settings.app.page_turn != PageTurn::Instant {
                 self.slide = Some((from, if forward { 1.0 } else { -1.0 }, now));
             }
         }
 
         let ppp = ui.ctx().pixels_per_point();
         let cur = self.current_page;
+        let effect = settings.app.page_turn;
+        let secs = if effect == PageTurn::Curl { crate::curl::SECS } else { 0.16 };
+        let now = match (self.slide, crate::curl::frozen()) {
+            (Some((.., t0)), Some(at)) => t0 + at * secs,
+            _ => now,
+        };
+        // A page held by the mouse (or its corner lifted under the pointer).
+        let grabbed = match &self.grab {
+            Some(g) if g.active() => g.target.map(|t| (g.forward, g.top, g.p, t)),
+            _ if !curl_on || sheets.is_empty() => None,
+            _ => match (crate::curl::frozen_drag(&sheets), self.peek) {
+                (Some(p), _) => self.curl_neighbor(true).map(|t| (true, false, p, t)),
+                (None, Some((forward, top))) if peek_amount > 0.0 => {
+                    self.curl_neighbor(forward).map(|t| (forward, top, crate::curl::peek_point(&sheets, forward, top, peek_amount), t))
+                }
+                _ => None,
+            },
+        };
+        if let Some((forward, top, p, target)) = grabbed {
+            let ctx = ui.ctx().clone();
+            let pan = std::mem::take(&mut self.pan);
+            let other = crate::curl::capture(&ctx, rect, |pa| {
+                self.draw_spread(pa, service, rect, target, 0.0, ppp);
+            });
+            self.pan = pan;
+            self.painted.clear();
+            let mut rects = Vec::new();
+            let here = crate::curl::capture(&ctx, rect, |pa| rects = self.draw_spread(pa, service, rect, cur, 0.0, ppp));
+            let paper = theme::rgb(self.filter.page_color());
+            if forward {
+                crate::curl::paint_at(&painter, rect, &here, &other, &rects, p, top, paper);
+            } else {
+                crate::curl::paint_at(&painter, rect, &other, &here, &rects, p, top, paper);
+            }
+            self.sheets = rects;
+            return events;
+        }
+
+        // The curl needs both spreads to have the same page geometry (it
+        // can't fold the lone cover into a pair); otherwise slide.
+        let curl = match self.slide {
+            Some((from, dir, t0)) if effect == PageTurn::Curl && now - t0 < secs => {
+                let ctx = ui.ctx().clone();
+                let pan = std::mem::take(&mut self.pan);
+                let mut old_rects = Vec::new();
+                let old = crate::curl::capture(&ctx, rect, |p| old_rects = self.draw_spread(p, service, rect, from, 0.0, ppp));
+                self.pan = pan;
+                self.painted.clear();
+                let mut new_rects = Vec::new();
+                let new = crate::curl::capture(&ctx, rect, |p| new_rects = self.draw_spread(p, service, rect, cur, 0.0, ppp));
+                let same = old_rects.len() == new_rects.len()
+                    && old_rects.iter().zip(&new_rects).all(|(a, b)| (a.min - b.min).length() < 2.0 && (a.max - b.max).length() < 2.0);
+                if same {
+                    let s = crate::curl::ease(((now - t0) / secs) as f32);
+                    let paper = theme::rgb(self.filter.page_color());
+                    if dir > 0.0 {
+                        crate::curl::paint(&painter, rect, &old, &new, &new_rects, s, paper);
+                    } else {
+                        crate::curl::paint(&painter, rect, &new, &old, &new_rects, 1.0 - s, paper);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                self.sheets = new_rects;
+                same
+            }
+            _ => false,
+        };
+        let secs = if curl { secs } else { 0.16 };
         match self.slide {
-            Some((from, dir, t0)) if now - t0 < 0.16 => {
-                let t = ((now - t0) / 0.16) as f32;
+            _ if curl => {}
+            Some((from, dir, t0)) if now - t0 < secs => {
+                self.painted.clear();
+                let t = ((now - t0) / secs) as f32;
                 let e = 1.0 - (1.0 - t).powi(3);
                 let w = rect.width();
                 let pan = std::mem::take(&mut self.pan);
                 self.draw_spread(&painter, service, rect, from, -dir * e * w, ppp);
                 self.pan = pan;
-                self.draw_spread(&painter, service, rect, cur, dir * (1.0 - e) * w, ppp);
+                self.sheets = self.draw_spread(&painter, service, rect, cur, dir * (1.0 - e) * w, ppp);
                 ui.ctx().request_repaint();
             }
             _ => {
                 self.slide = None;
-                self.draw_spread(&painter, service, rect, cur, 0.0, ppp);
+                self.painted.clear();
+                self.sheets = self.draw_spread(&painter, service, rect, cur, 0.0, ppp);
             }
         }
         // Prefetch the next spread.

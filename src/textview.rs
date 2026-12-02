@@ -11,7 +11,7 @@ use egui::text::{CCursor, LayoutJob, LayoutSection, TextFormat};
 use egui::{Align, Color32, FontFamily, FontId, Galley, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 
 use crate::book::{Block, BlockKind, TextBook};
-use crate::config::Settings;
+use crate::config::{PageTurn, Settings};
 use crate::fonts;
 use crate::keys::{Action, CaretMove};
 use crate::library::Position;
@@ -45,6 +45,10 @@ struct Paged {
     page: usize,
     turn: i32,
     slide: Option<(usize, usize, f32, f64)>,
+    /// A page held by the mouse (page-curl mode); the target is (section, page).
+    grab: Option<crate::curl::Grab<(usize, usize)>>,
+    /// Corner under the mouse, lifted a little: (forward, top).
+    peek: Option<(bool, bool)>,
     two: bool,
     count: usize,
 }
@@ -1290,6 +1294,15 @@ impl TextView {
         true
     }
 
+    /// The spread one turn away, without moving there.
+    fn neighbor(&mut self, forward: bool, step: usize, st: &Style, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let here = (self.pg.section, self.pg.page);
+        let moved = self.step_page(forward, step, st, ctx);
+        let there = (self.pg.section, self.pg.page);
+        (self.pg.section, self.pg.page) = here;
+        moved.then_some(there)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ui_paged(&mut self, ui: &mut egui::Ui, rect: Rect, resp: egui::Response, st: &Style, settings: &Settings, two: bool, mut events: ViewEvents) -> ViewEvents {
         let ctx = ui.ctx().clone();
@@ -1315,8 +1328,50 @@ impl TextView {
             (self.pg.section, self.pg.page) = self.locate(block, y, st, &ctx);
         }
 
+        // Page curl: the outer edge strips can be grabbed and dragged.
+        let sheets = sheet_rects(rect, rect.center().x, two, sheet_w);
+        let curl_on = settings.app.page_turn == PageTurn::Curl;
+        if curl_on {
+            let mut grab = self.pg.grab.take();
+            let (hovered, enabled) = (resp.hovered(), self.input_enabled);
+            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, |f| self.neighbor(f, step, st, &ctx));
+            self.pg.grab = grab;
+            match event {
+                crate::curl::GrabEvent::Tap(forward) if settings.text.click_to_turn => self.pg.turn += if forward { 1 } else { -1 },
+                crate::curl::GrabEvent::Done((sec, page)) => (self.pg.section, self.pg.page) = (sec, page),
+                _ => {}
+            }
+            let hover = if hovered && self.pg.grab.is_none() { ui.input(|i| i.pointer.hover_pos()) } else { None };
+            match &self.pg.grab {
+                Some(g) if g.active() => {
+                    self.pg.slide = None;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                Some(_) => {}
+                None => {
+                    if hover.and_then(|p| crate::curl::grab_zone(&sheets, p)).is_some() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if let Some(c) = hover.and_then(|p| crate::curl::corner_zone(&sheets, p)) {
+                        self.pg.peek = Some(c);
+                    }
+                }
+            }
+        } else {
+            self.pg.grab = None;
+        }
+        let peeking = curl_on && self.pg.grab.is_none() && self.pg.peek.is_some() && {
+            let hover = ui.input(|i| i.pointer.hover_pos());
+            resp.hovered() && hover.and_then(|p| crate::curl::corner_zone(&sheets, p)) == self.pg.peek
+        };
+        let peek_amount = ctx.animate_bool_with_time(resp.id.with("curl-peek"), peeking, 0.15);
+        if peek_amount == 0.0 && !peeking {
+            self.pg.peek = None;
+        }
+
         // Input: wheel and edge clicks turn pages, the centre toggles the controls.
-        if resp.hovered() {
+        let held = self.pg.grab.is_some();
+        if resp.hovered() && !held {
             let (raw, zoom, now) = ui.input(|i| (crate::input::raw_wheel(i), i.zoom_delta(), i.time));
             if zoom != 1.0 {
                 events.font_delta = self.font_zoom.feed(zoom);
@@ -1324,13 +1379,15 @@ impl TextView {
                 self.pg.turn += self.wheel.feed(-raw, now);
             }
         }
-        match self.pointer_input(ui, &resp, rect, settings, 0.25, true, &mut events) {
-            Some(Tap::Prev) => self.pg.turn -= 1,
-            Some(Tap::Next) => self.pg.turn += 1,
-            Some(Tap::Toggle) => events.toggle_controls = true,
-            None => {}
+        if !held {
+            match self.pointer_input(ui, &resp, rect, settings, 0.25, true, &mut events) {
+                Some(Tap::Prev) => self.pg.turn -= 1,
+                Some(Tap::Next) => self.pg.turn += 1,
+                Some(Tap::Toggle) => events.toggle_controls = true,
+                None => {}
+            }
         }
-        if self.pg.turn != 0 {
+        if self.pg.turn != 0 && !held {
             let from = (self.pg.section, self.pg.page - self.pg.page % step);
             let forward = self.pg.turn > 0;
             let mut moved = false;
@@ -1338,7 +1395,7 @@ impl TextView {
                 moved |= self.step_page(forward, step, st, &ctx);
             }
             self.pg.turn = 0;
-            if moved && settings.app.smooth_scroll {
+            if moved && settings.app.page_turn != PageTurn::Instant {
                 let now = ui.input(|i| i.time);
                 self.pg.slide = Some((from.0, from.1, if forward { 1.0 } else { -1.0 }, now));
             }
@@ -1361,9 +1418,53 @@ impl TextView {
         let now = ui.input(|i| i.time);
         let (sec, page) = (self.pg.section, self.pg.page);
         self.painted.clear();
+        let effect = settings.app.page_turn;
+        let secs = if effect == PageTurn::Curl { crate::curl::SECS } else { SLIDE_SECS };
+        let now = match (self.pg.slide, crate::curl::frozen()) {
+            (Some((.., t0)), Some(at)) => t0 + at * secs,
+            _ => now,
+        };
+
+        // A page held by the mouse (or its corner lifted under the pointer).
+        let held = match &self.pg.grab {
+            Some(g) if g.active() => g.target.map(|t| (g.forward, g.top, g.p, t)),
+            _ if !curl_on => None,
+            _ => match (crate::curl::frozen_drag(&sheets), self.pg.peek) {
+                (Some(p), _) => self.neighbor(true, step, st, &ctx).map(|t| (true, false, p, t)),
+                (None, Some((forward, top))) if peek_amount > 0.0 => {
+                    self.neighbor(forward, step, st, &ctx).map(|t| (forward, top, crate::curl::peek_point(&sheets, forward, top, peek_amount), t))
+                }
+                _ => None,
+            },
+        };
+        if let Some((forward, top, p, (ts, tp))) = held {
+            let other = crate::curl::capture(&ctx, rect, |pa| self.paint_spread(pa, rect, 0.0, ts, tp, two, sheet_w, st, &ctx));
+            self.painted.clear();
+            let here = crate::curl::capture(&ctx, rect, |pa| self.paint_spread(pa, rect, 0.0, sec, page, two, sheet_w, st, &ctx));
+            if forward {
+                crate::curl::paint_at(&painter, rect, &here, &other, &sheets, p, top, st.bg);
+            } else {
+                crate::curl::paint_at(&painter, rect, &other, &here, &sheets, p, top, st.bg);
+            }
+            return events;
+        }
+
         match self.pg.slide {
-            Some((fs, fp, dir, t0)) if now - t0 < SLIDE_SECS => {
-                let t = ((now - t0) / SLIDE_SECS) as f32;
+            Some((fs, fp, dir, t0)) if now - t0 < secs && effect == PageTurn::Curl => {
+                let s = crate::curl::ease(((now - t0) / secs) as f32);
+                let old = crate::curl::capture(&ctx, rect, |p| self.paint_spread(p, rect, 0.0, fs, fp, two, sheet_w, st, &ctx));
+                self.painted.clear();
+                let new = crate::curl::capture(&ctx, rect, |p| self.paint_spread(p, rect, 0.0, sec, page, two, sheet_w, st, &ctx));
+                let sheets: Vec<Rect> = sheet_rects(rect, rect.center().x, two, sheet_w);
+                if dir > 0.0 {
+                    crate::curl::paint(&painter, rect, &old, &new, &sheets, s, st.bg);
+                } else {
+                    crate::curl::paint(&painter, rect, &new, &old, &sheets, 1.0 - s, st.bg);
+                }
+                ctx.request_repaint();
+            }
+            Some((fs, fp, dir, t0)) if now - t0 < secs => {
+                let t = ((now - t0) / secs) as f32;
                 let e = 1.0 - (1.0 - t).powi(3);
                 let w = rect.width();
                 self.paint_spread(&painter, rect, -dir * e * w, fs, fp, two, sheet_w, st, &ctx);
@@ -1382,14 +1483,7 @@ impl TextView {
     fn paint_spread(&mut self, painter: &egui::Painter, rect: Rect, x_off: f32, sec: usize, page: usize, two: bool, sheet_w: f32, st: &Style, ctx: &egui::Context) {
         let pages = self.section_pages(sec, st, ctx);
         let c = rect.center().x + x_off;
-        let sheets: Vec<(Rect, usize)> = if two {
-            vec![
-                (Rect::from_min_size(pos2(c - sheet_w, rect.top()), vec2(sheet_w, rect.height())), page),
-                (Rect::from_min_size(pos2(c, rect.top()), vec2(sheet_w, rect.height())), page + 1),
-            ]
-        } else {
-            vec![(Rect::from_center_size(pos2(c, rect.center().y), vec2(sheet_w, rect.height())), page)]
-        };
+        let sheets: Vec<(Rect, usize)> = sheet_rects(rect, c, two, sheet_w).into_iter().zip(page..).collect();
         for (sheet, p) in &sheets {
             painter.rect_filled(*sheet, 0.0, st.bg);
             let Some(slices) = pages.get(*p) else { continue };
@@ -1408,6 +1502,18 @@ impl TextView {
             let x = c;
             painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, st.fg.gamma_multiply(0.12)));
         }
+    }
+}
+
+/// Page sheets of a spread centred at `c`: one, or two meeting at the spine.
+fn sheet_rects(rect: Rect, c: f32, two: bool, sheet_w: f32) -> Vec<Rect> {
+    if two {
+        vec![
+            Rect::from_min_size(pos2(c - sheet_w, rect.top()), vec2(sheet_w, rect.height())),
+            Rect::from_min_size(pos2(c, rect.top()), vec2(sheet_w, rect.height())),
+        ]
+    } else {
+        vec![Rect::from_center_size(pos2(c, rect.center().y), vec2(sheet_w, rect.height()))]
     }
 }
 
