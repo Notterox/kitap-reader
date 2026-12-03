@@ -28,9 +28,15 @@ fn main() -> eframe::Result {
     // A file passed on the command line (e.g. by double-clicking it in Explorer).
     let initial: Option<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).find(|p| !p.to_string_lossy().starts_with("--"));
 
+    // The app used to be called "Book Reader": bring its data and Explorer
+    // registration along, once.
+    config::migrate_old_config();
+    #[cfg(windows)]
+    assoc::migrate();
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Book Reader")
-        .with_app_id("book-reader")
+        .with_title(config::APP_NAME)
+        .with_app_id("kitap-reader")
         .with_inner_size([1180.0, 820.0])
         .with_min_inner_size([420.0, 320.0])
         .with_drag_and_drop(true)
@@ -40,35 +46,31 @@ fn main() -> eframe::Result {
         viewport = state.apply(viewport);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Book Reader", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial)))))
+    eframe::run_native(config::APP_NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial)))))
 }
 
-/// A simple generated icon: a dark rounded square with a light open book.
+/// The Kitap logo (assets/icon/kitap-256.png, rendered from kitap.svg by
+/// scripts/make_icon.py) for the window and taskbar.
 fn app_icon() -> egui::IconData {
-    let n = 64usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Rounded square.
-            let r = 12.0;
-            let cx = fx.clamp(r, n as f32 - r);
-            let cy = fy.clamp(r, n as f32 - r);
-            let inside = (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r;
-            let mut c = if inside { [0x1C, 0x1C, 0x1C, 0xFF] } else { [0, 0, 0, 0] };
-            // Two pages.
-            let page = (14.0..=50.0).contains(&fy) && ((12.0..=30.5).contains(&fx) || (33.5..=52.0).contains(&fx));
-            if inside && page {
-                c = [0xE8, 0xE6, 0xE3, 0xFF];
-                // Text lines.
-                let line = ((fy - 20.0) % 6.0) < 1.6 && fy > 19.0 && fy < 46.0;
-                let margin = (16.0..=27.0).contains(&fx) || (37.0..=48.0).contains(&fx);
-                if line && margin {
-                    c = [0x85, 0x82, 0x7E, 0xFF];
-                }
-            }
-            rgba[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&c);
+    const PNG: &[u8] = include_bytes!("../assets/icon/kitap-256.png");
+    match image::load_from_memory(PNG) {
+        Ok(img) => {
+            let img = img.to_rgba8();
+            egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+        }
+        Err(e) => {
+            log::warn!("cannot decode the app icon: {e}");
+            egui::IconData::default()
         }
     }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_icon_decodes() {
+        let icon = super::app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }

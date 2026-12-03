@@ -463,6 +463,8 @@ pub struct PdfView {
     peek: Option<(bool, bool)>,
     /// Page rects of the spread drawn last frame (for grabbing).
     sheets: Vec<Rect>,
+    /// Page-curl turns in flight, by spread start.
+    flips: crate::curl::Flips<usize>,
     // Text layer and selection.
     text: HashMap<usize, std::sync::Arc<Vec<PdfChar>>>,
     text_requested: HashSet<usize>,
@@ -523,6 +525,7 @@ impl PdfView {
             grab: None,
             peek: None,
             sheets: Vec::new(),
+            flips: Default::default(),
             text: HashMap::new(),
             text_requested: HashSet::new(),
             painted: Vec::new(),
@@ -1444,13 +1447,17 @@ impl PdfView {
         let moved = self.turn_page(forward);
         let there = self.current_page;
         (self.current_page, self.pan) = (here, pan);
-        let (a, b) = (self.spread_pages(here), self.spread_pages(there));
-        let same = a.len() == b.len()
+        (moved && self.same_layout(here, there)).then_some(there)
+    }
+
+    /// Whether two spreads have the same number and sizes of pages.
+    fn same_layout(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.spread_pages(a), self.spread_pages(b));
+        a.len() == b.len()
             && a.iter().zip(&b).all(|(&x, &y)| {
                 let (sx, sy) = (self.info.page_sizes[x], self.info.page_sizes[y]);
                 (sx[0] - sy[0]).abs() < 0.5 && (sx[1] - sy[1]).abs() < 0.5
-            });
-        (moved && same).then_some(there)
+            })
     }
 
     fn spread_scale(&self, pages: &[usize], view: Vec2) -> f32 {
@@ -1529,7 +1536,8 @@ impl PdfView {
         if curl_on && !sheets.is_empty() {
             let ctx = ui.ctx().clone();
             let mut grab = self.grab.take();
-            let (hovered, enabled) = (resp.hovered(), self.input_enabled);
+            // Grabbing waits until quick turns have landed.
+            let (hovered, enabled) = (resp.hovered() && self.flips.is_empty(), self.input_enabled);
             let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, |f| self.curl_neighbor(f));
             self.grab = grab;
             match event {
@@ -1599,28 +1607,62 @@ impl PdfView {
         }
         let now = ui.input(|i| i.time);
         if self.turn != 0 && !held {
-            let from = self.current_page;
+            let start = self.current_page;
             let forward = self.turn > 0;
-            let mut moved = false;
+            let (mut moved, mut slide) = (false, settings.app.page_turn == PageTurn::Slide);
             for _ in 0..self.turn.unsigned_abs() {
-                moved |= self.turn_page(forward);
+                let from = self.current_page;
+                if self.turn_page(forward) {
+                    moved = true;
+                    let to = self.current_page;
+                    if curl_on && self.same_layout(from, to) {
+                        // Each turn sends off its own leaf.
+                        self.flips.turn(from, to, forward);
+                    } else if curl_on {
+                        // The cover can't fold into a pair: slide instead.
+                        self.flips.clear();
+                        slide = true;
+                    }
+                }
             }
             self.turn = 0;
-            if moved && settings.app.page_turn != PageTurn::Instant {
-                self.slide = Some((from, if forward { 1.0 } else { -1.0 }, now));
+            if moved && slide {
+                self.slide = Some((start, if forward { 1.0 } else { -1.0 }, now));
             }
+        }
+        if !curl_on {
+            self.flips.clear();
         }
 
         let ppp = ui.ctx().pixels_per_point();
         let cur = self.current_page;
-        let effect = settings.app.page_turn;
-        let secs = if effect == PageTurn::Curl { crate::curl::SECS } else { 0.16 };
-        let now = match (self.slide, crate::curl::frozen()) {
-            (Some((.., t0)), Some(at)) => t0 + at * secs,
-            _ => now,
-        };
+
+        // Leaves in flight after quick turns.
+        let flipping = curl_on && !sheets.is_empty() && self.flips.tick(now, cur);
+        if flipping {
+            let ctx = ui.ctx().clone();
+            let spreads = self.flips.spreads();
+            let leaves: Vec<(egui::Pos2, bool)> = self.flips.progress().into_iter().map(|s| (crate::curl::auto_point(&sheets, s), false)).collect();
+            // Paint the spread being shown last, so hit-testing matches it.
+            let mut prims: Vec<Option<Vec<egui::epaint::ClippedPrimitive>>> = vec![None; spreads.len()];
+            for (i, &start) in spreads.iter().enumerate().filter(|(_, s)| **s != cur) {
+                prims[i] = Some(crate::curl::capture(&ctx, rect, |pa| {
+                    self.draw_spread(pa, service, rect, start, 0.0, ppp);
+                }));
+            }
+            self.painted.clear();
+            let mut rects = Vec::new();
+            let here = crate::curl::capture(&ctx, rect, |pa| rects = self.draw_spread(pa, service, rect, cur, 0.0, ppp));
+            let refs: Vec<&[egui::epaint::ClippedPrimitive]> = prims.iter().map(|p| p.as_deref().unwrap_or(&here)).collect();
+            crate::curl::paint_stack(&painter, rect, &refs, &leaves, &rects, theme::rgb(self.filter.page_color()));
+            self.sheets = rects;
+            self.slide = None;
+            ctx.request_repaint();
+        }
+
         // A page held by the mouse (or its corner lifted under the pointer).
         let grabbed = match &self.grab {
+            _ if flipping => None,
             Some(g) if g.active() => g.target.map(|t| (g.forward, g.top, g.p, t)),
             _ if !curl_on || sheets.is_empty() => None,
             _ => match (crate::curl::frozen_drag(&sheets), self.peek) {
@@ -1651,41 +1693,11 @@ impl PdfView {
             return events;
         }
 
-        // The curl needs both spreads to have the same page geometry (it
-        // can't fold the lone cover into a pair); otherwise slide.
-        let curl = match self.slide {
-            Some((from, dir, t0)) if effect == PageTurn::Curl && now - t0 < secs => {
-                let ctx = ui.ctx().clone();
-                let pan = std::mem::take(&mut self.pan);
-                let mut old_rects = Vec::new();
-                let old = crate::curl::capture(&ctx, rect, |p| old_rects = self.draw_spread(p, service, rect, from, 0.0, ppp));
-                self.pan = pan;
-                self.painted.clear();
-                let mut new_rects = Vec::new();
-                let new = crate::curl::capture(&ctx, rect, |p| new_rects = self.draw_spread(p, service, rect, cur, 0.0, ppp));
-                let same = old_rects.len() == new_rects.len()
-                    && old_rects.iter().zip(&new_rects).all(|(a, b)| (a.min - b.min).length() < 2.0 && (a.max - b.max).length() < 2.0);
-                if same {
-                    let s = crate::curl::ease(((now - t0) / secs) as f32);
-                    let paper = theme::rgb(self.filter.page_color());
-                    if dir > 0.0 {
-                        crate::curl::paint(&painter, rect, &old, &new, &new_rects, s, paper);
-                    } else {
-                        crate::curl::paint(&painter, rect, &new, &old, &new_rects, 1.0 - s, paper);
-                    }
-                    ui.ctx().request_repaint();
-                }
-                self.sheets = new_rects;
-                same
-            }
-            _ => false,
-        };
-        let secs = if curl { secs } else { 0.16 };
         match self.slide {
-            _ if curl => {}
-            Some((from, dir, t0)) if now - t0 < secs => {
+            _ if flipping => {}
+            Some((from, dir, t0)) if now - t0 < 0.16 => {
                 self.painted.clear();
-                let t = ((now - t0) / secs) as f32;
+                let t = ((now - t0) / 0.16) as f32;
                 let e = 1.0 - (1.0 - t).powi(3);
                 let w = rect.width();
                 let pan = std::mem::take(&mut self.pan);

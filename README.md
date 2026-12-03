@@ -1,7 +1,7 @@
-# Book Reader
+# Kitap Reader
 
 A quiet, fast desktop reader for books and PDFs, written in Rust with
-[egui](https://github.com/emilk/egui). Windows first.
+[egui](https://github.com/emilk/egui). Windows first. (*Kitap* is Turkish for "book".)
 
 - **Formats:** PDF (via PDFium), EPUB 2/3, FB2 and `.fb2.zip`/`.fbz`, MOBI/AZW/AZW3 (no DRM), HTML, TXT
   (UTF-8, UTF-16 and legacy encodings such as windows-1251 are detected).
@@ -16,7 +16,8 @@ A quiet, fast desktop reader for books and PDFs, written in Rust with
   it (your place is remembered either way).
 - **Pages or scrolling:** books open in pages by default and PDFs scroll; switch either with `p`.
   On a wide window you get a two-page spread (books narrow their column a little for it;
-  PDFs show the cover alone, then 2–3, 4–5, …). Page turns slide in quickly.
+  PDFs show the cover alone, then 2–3, 4–5, …). Pages turn with a paper-like curl you can also
+  drag with the mouse (or a quick slide, or no animation).
 - **Your look:** the window is always dark; the page is white or dark (Ctrl+R).
   Books: any installed font, size, line spacing, column width, justification.
   PDFs: per page-colour filters (recolor with your own ink/paper colours, invert keeping image
@@ -30,7 +31,11 @@ cargo run --release -- "C:\path\to\book.epub"
 ```
 
 `build.rs` copies `vendor/pdfium/pdfium.dll` next to the executable. When shipping, keep
-`pdfium.dll` in the same folder as `book-reader.exe`. Without it everything except PDF works.
+`pdfium.dll` in the same folder as `kitap-reader.exe`. Without it everything except PDF works.
+
+The app icon lives in `assets/icon/kitap.svg`. `python scripts/make_icon.py` (needs `resvg` and
+Pillow) renders it into `kitap.ico`, which `build.rs` embeds in the .exe for Explorer and the
+taskbar, and `kitap-256.png`, the window icon.
 
 ## Keys
 
@@ -71,7 +76,9 @@ Page turns (paged layout) curl like paper by default (`set turn curl|slide|none`
 Reading settings › Layout › Turn). With the curl, grab a page by its outer edge and drag it
 over: the corner follows the mouse; let go past a third of the way (or flick) to turn, or
 earlier to let it fall back. The right page's edge turns forward, the left edge turns back,
-and the corner lifts a little when the mouse comes near it.
+and the corner lifts a little when the mouse comes near it. Quick turns (holding a key, fast
+clicks) send several leaves flying at once and speed them up; turning back while a leaf is still
+in the air sends that same leaf back.
 
 ## Explorer integration
 
@@ -81,17 +88,19 @@ Windows then lets you pick it as the default app in *Settings › Apps › Defau
 
 ## Where things are stored
 
-`%APPDATA%\BookReader\config\`: `settings.toml`, `library.json`, `window.json` (window size,
-position and maximized state) and `covers\` (library thumbnails).
+`%APPDATA%\Kitap Reader\config\`: `settings.toml`, `library.json`, `window.json` (window size,
+position and maximized state) and `covers\` (library thumbnails). Data from before the rename
+(`%APPDATA%\BookReader`) is moved over on the first start, and an existing “Open with”
+registration is switched to the new name.
 
 The app always starts on the library; a book opens straight away only when it was passed to the
 app (double-clicked in Explorer, “Open with”, or given on the command line).
-Set `BOOK_READER_CONFIG_DIR` to use another folder (handy for testing).
+Set `KITAP_CONFIG_DIR` to use another folder (handy for testing).
 
 ## Development
 
 `cargo test` runs the parser, key-handling, filter and layout tests.
-`BOOK_READER_SCRIPT=":o C:\book.epub;pin;Tab"` runs keys/commands after start-up and
-`BOOK_READER_SCREENSHOT=out.png` saves a screenshot and quits.
+`KITAP_SCRIPT=":o C:\book.epub;pin;Tab"` runs keys/commands after start-up and
+`KITAP_SCREENSHOT=out.png` saves a screenshot and quits.
 
 Design notes live in `PRODUCT.md` and `.impeccable/`.

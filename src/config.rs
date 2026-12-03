@@ -6,13 +6,55 @@ use serde::{Deserialize, Serialize};
 
 use crate::filters::PdfFilter;
 
-/// `%APPDATA%\BookReader\config` on Windows. `BOOK_READER_CONFIG_DIR` overrides it
+/// The app's name, as shown in the window title and in Explorer.
+pub const APP_NAME: &str = "Kitap Reader";
+
+/// The folder name the app used while it was called "Book Reader".
+const OLD_DIR_NAME: &str = "BookReader";
+
+/// `%APPDATA%\Kitap Reader\config` on Windows. `KITAP_CONFIG_DIR` overrides it
 /// (handy for testing without touching the real library).
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("BOOK_READER_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("KITAP_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    directories::ProjectDirs::from("", "", "BookReader").map(|d| d.config_dir().to_path_buf())
+    directories::ProjectDirs::from("", "", APP_NAME).map(|d| d.config_dir().to_path_buf())
+}
+
+/// Moves settings, library and covers over from the "Book Reader" folder,
+/// once: only when the new folder doesn't exist yet and the old one does.
+pub fn migrate_old_config() {
+    if std::env::var_os("KITAP_CONFIG_DIR").is_some() {
+        return;
+    }
+    let project = |name: &str| directories::ProjectDirs::from("", "", name).and_then(|d| d.config_dir().parent().map(PathBuf::from));
+    if let (Some(old), Some(new)) = (project(OLD_DIR_NAME), project(APP_NAME)) {
+        move_dir_once(&old, &new);
+    }
+}
+
+/// Moves `old` to `new` unless `new` already exists (or `old` doesn't).
+fn move_dir_once(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::rename(old, new).or_else(|_| copy_dir(old, new)) {
+        log::warn!("cannot move {} to {}: {e}", old.display(), new.display());
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -243,6 +285,33 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_config_folder_moves_once() {
+        let base = std::env::temp_dir().join(format!("kitap-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (old, new) = (base.join("BookReader"), base.join("Kitap Reader"));
+        std::fs::create_dir_all(old.join("config").join("covers")).unwrap();
+        std::fs::write(old.join("config").join("library.json"), "{}").unwrap();
+        std::fs::write(old.join("config").join("covers").join("a.png"), "x").unwrap();
+
+        move_dir_once(&old, &new);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(new.join("config").join("library.json")).unwrap(), "{}");
+        assert!(new.join("config").join("covers").join("a.png").exists());
+
+        // An existing new folder is never overwritten.
+        std::fs::create_dir_all(old.join("config")).unwrap();
+        std::fs::write(old.join("config").join("library.json"), "old").unwrap();
+        move_dir_once(&old, &new);
+        assert_eq!(std::fs::read_to_string(new.join("config").join("library.json")).unwrap(), "{}");
+
+        // The copy fallback copies nested folders.
+        let copy = base.join("copy");
+        copy_dir(&new, &copy).unwrap();
+        assert!(copy.join("config").join("covers").join("a.png").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn settings_roundtrip_through_toml() {

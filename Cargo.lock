@@ -544,34 +544,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "book-reader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "chardetng",
- "directories",
- "eframe",
- "egui",
- "encoding_rs",
- "env_logger",
- "fontdb",
- "image",
- "log",
- "mobi",
- "pdfium-render",
- "rfd",
- "roxmltree 0.21.2",
- "scraper",
- "serde",
- "serde_json",
- "toml",
- "windows-sys 0.101.0",
- "winreg",
- "zip",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2195,6 +2167,35 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kitap-reader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chardetng",
+ "directories",
+ "eframe",
+ "egui",
+ "encoding_rs",
+ "env_logger",
+ "fontdb",
+ "image",
+ "log",
+ "mobi",
+ "pdfium-render",
+ "rfd",
+ "roxmltree 0.21.2",
+ "scraper",
+ "serde",
+ "serde_json",
+ "toml",
+ "windows-sys 0.101.0",
+ "winreg",
+ "winresource",
+ "zip",
+]
 
 [[package]]
 name = "kurbo"
@@ -4995,6 +4996,16 @@ checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml",
+ "version_check",
 ]
 
 [[package]]

@@ -16,11 +16,11 @@ use egui::{Color32, Context, Id, LayerId, Mesh, Order, Painter, Pos2, Rect, Shap
 /// Turn length in seconds.
 pub const SECS: f64 = 0.55;
 
-/// Dev hook: `BOOK_READER_CURL_AT=0.4` freezes every turn at that point of
+/// Dev hook: `KITAP_CURL_AT=0.4` freezes every turn at that point of
 /// its timeline, for screenshots.
 pub fn frozen() -> Option<f64> {
     static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| std::env::var("BOOK_READER_CURL_AT").ok()?.parse::<f64>().ok().map(|v| v.clamp(0.0, 0.999)))
+    *AT.get_or_init(|| std::env::var("KITAP_CURL_AT").ok()?.parse::<f64>().ok().map(|v| v.clamp(0.0, 0.999)))
 }
 
 /// Eases a linear 0..1 time into the turn's progress.
@@ -241,25 +241,64 @@ fn clamp_corner(sheets: &[Rect], p: Pos2, top: bool) -> Pos2 {
     p
 }
 
-/// Paints a turn in progress. `front` is the spread being turned away,
-/// `back` the one being revealed; `s` runs 0 → 1 for a forward turn (play it
-/// 1 → 0 with the spreads swapped for a backward one).
-pub fn paint(painter: &Painter, view: Rect, front: &[ClippedPrimitive], back: &[ClippedPrimitive], sheets: &[Rect], s: f32, paper: Color32) {
+/// Where the free (bottom) corner is on an automatic turn at progress `s`:
+/// it travels over the spine to its mirror position, lifting a little on the
+/// way so the fold starts diagonal and ends upright.
+pub fn auto_point(sheets: &[Rect], s: f32) -> Pos2 {
     let s = s.clamp(0.0, 1.0);
     let c = corner(sheets, false);
     let (w, h) = (leaf_width(sheets), sheets.last().map_or(0.0, |r| r.height()));
-    // The corner travels over the spine to its mirror position, lifting a
-    // little on the way so the fold starts diagonal and ends upright.
-    let p = pos2(c.x - 2.0 * w * s, c.y - 0.14 * h.min(1.6 * w) * (PI * s).sin());
-    paint_at(painter, view, front, back, sheets, p, false, paper);
+    pos2(c.x - 2.0 * w * s, c.y - 0.14 * h.min(1.6 * w) * (PI * s).sin())
 }
 
-/// Paints the leaf with its free corner (`top` or bottom) moved to `p`.
+/// Paints one leaf turning from spread `front` to `back`, its free corner
+/// (`top` or bottom) moved to `p`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_at(painter: &Painter, view: Rect, front: &[ClippedPrimitive], back: &[ClippedPrimitive], sheets: &[Rect], p: Pos2, top: bool, paper: Color32) {
+    paint_stack(painter, view, &[front, back], &[(p, top)], sheets, paper);
+}
+
+/// Paints several leaves in flight: leaf `i` turns from `spreads[i]` to
+/// `spreads[i + 1]`, with its free corner at `leaves[i]`.
+///
+/// Layering: the parts still lying on the right go first, earlier leaves on
+/// top (they came off the pile first); then the folded parts, later leaves on
+/// top (they land on the left pile last). So when a leaf lands, the ones
+/// still in the air are already drawn above it and nothing pops.
+pub fn paint_stack(painter: &Painter, view: Rect, spreads: &[&[ClippedPrimitive]], leaves: &[(Pos2, bool)], sheets: &[Rect], paper: Color32) {
     let id = |p: Pos2| p;
     let view_planes = rect_planes(view);
     let mut out = Out::default();
+    let (Some(first), Some(last)) = (spreads.first(), spreads.last()) else { return };
+    // The pages under all the leaves: the newest spread, and on the left the
+    // page the first leaf started from.
+    out.prims(last, &view_planes, &id, 1.0);
+    if sheets.len() == 2 && leaves.len() + 1 == spreads.len() && !leaves.is_empty() {
+        let mut planes = view_planes.to_vec();
+        planes.extend(rect_planes(sheets[0]));
+        out.prims(first, &planes, &id, 1.0);
+    }
+    for flat in [true, false] {
+        let order: Vec<usize> = if flat { (0..leaves.len()).rev().collect() } else { (0..leaves.len()).collect() };
+        for i in order {
+            let (p, top) = leaves[i];
+            if let (Some(front), Some(back)) = (spreads.get(i), spreads.get(i + 1)) {
+                leaf(&mut out, &view_planes, front, back, sheets, p, top, paper, flat);
+            }
+        }
+    }
+    // Keep everything inside the reader.
+    let mut clipped = Out::default();
+    let prims: Vec<ClippedPrimitive> = out.meshes.into_iter().map(|m| ClippedPrimitive { clip_rect: view, primitive: Primitive::Mesh(m) }).collect();
+    clipped.prims(&prims, &[], &id, 1.0);
+    clipped.paint(painter);
+}
+
+/// One leaf: with `flat`, the part still lying on the right and the shadow
+/// it casts; otherwise the folded flap.
+#[allow(clippy::too_many_arguments)]
+fn leaf(out: &mut Out, view_planes: &[Plane; 4], front: &[ClippedPrimitive], back: &[ClippedPrimitive], sheets: &[Rect], p: Pos2, top: bool, paper: Color32, flat: bool) {
+    let id = |p: Pos2| p;
     let Some(&turning) = sheets.last() else { return };
     let two = sheets.len() == 2;
     let spine = spine(sheets);
@@ -267,9 +306,13 @@ pub fn paint_at(painter: &Painter, view: Rect, front: &[ClippedPrimitive], back:
     let corner = corner(sheets, top);
     let s = progress(sheets, p, top);
     let d = corner - p;
+    let mut planes: Vec<Plane> = view_planes.to_vec();
+    planes.extend(rect_planes(turning));
     if d.length() < 0.5 || w <= 1.0 {
-        out.prims(front, &view_planes, &id, 1.0);
-        out.paint(painter);
+        // Still flat on the right.
+        if flat {
+            out.prims(front, &planes, &id, 1.0);
+        }
         return;
     }
     let n = d.normalized();
@@ -278,33 +321,24 @@ pub fn paint_at(painter: &Painter, view: Rect, front: &[ClippedPrimitive], back:
     let corner_side = Plane { n, c: n.dot(m.to_vec2()) };
     let spine_side = corner_side.flipped();
     let reflect = move |q: Pos2| q - 2.0 * n.dot(q - m) * n;
-
-    // 1. The new spread underneath.
-    out.prims(back, &view_planes, &id, 1.0);
-
-    // 2. The old spread: its left page whole, the turning page up to the fold.
-    let mut planes: Vec<Plane> = view_planes.to_vec();
-    if two {
-        planes.extend(rect_planes(sheets[0]));
-        out.prims(front, &planes, &id, 1.0);
-    }
-    planes.clear();
-    planes.extend(view_planes);
-    planes.extend(rect_planes(turning));
-    planes.push(spine_side);
-    out.prims(front, &planes, &id, 1.0);
-
-    // 3. Shadow cast by the lifted page onto the revealed one.
     let lift = (PI * s).sin();
-    let shadow_w = (0.04 + 0.12 * lift) * w;
-    let mut shadow = solid(turning, &[corner_side, Plane { n: -n, c: -(corner_side.c + shadow_w) }]);
-    for v in &mut shadow {
-        let k = 1.0 - (corner_side.dist(v.pos) / shadow_w).clamp(0.0, 1.0);
-        v.color = Color32::from_black_alpha((60.0 * k * k * (0.4 + 0.6 * lift)) as u8);
-    }
-    out.poly(TextureId::default(), &shadow);
 
-    // 4. The flap: the folded part, reflected across the fold.
+    if flat {
+        // The part of the leaf still lying flat, up to the fold...
+        planes.push(spine_side);
+        out.prims(front, &planes, &id, 1.0);
+        // ...and the shadow the lifted part casts on the page it reveals.
+        let shadow_w = (0.04 + 0.12 * lift) * w;
+        let mut shadow = solid(turning, &[corner_side, Plane { n: -n, c: -(corner_side.c + shadow_w) }]);
+        for v in &mut shadow {
+            let k = 1.0 - (corner_side.dist(v.pos) / shadow_w).clamp(0.0, 1.0);
+            v.color = Color32::from_black_alpha((60.0 * k * k * (0.4 + 0.6 * lift)) as u8);
+        }
+        out.poly(TextureId::default(), &shadow);
+        return;
+    }
+
+    // The flap: the folded part, reflected across the fold.
     let mut flap = solid(turning, &[corner_side]);
     if flap.len() >= 3 {
         // A single page vanishes behind the spine at the end of the turn.
@@ -364,12 +398,131 @@ pub fn paint_at(painter: &Painter, view: Rect, front: &[ClippedPrimitive], back:
         }
         out.poly(TextureId::default(), &hl);
     }
+}
 
-    // Keep everything inside the reader.
-    let mut clipped = Out::default();
-    let prims: Vec<ClippedPrimitive> = out.meshes.into_iter().map(|m| ClippedPrimitive { clip_rect: view, primitive: Primitive::Mesh(m) }).collect();
-    clipped.prims(&prims, &[], &id, 1.0);
-    clipped.paint(painter);
+// ----- several turns in flight --------------------------------------------
+
+/// At most this many leaves in the air; further turns ride on the newest.
+pub const MAX_LEAVES: usize = 4;
+
+#[derive(Clone, Copy, Debug)]
+struct Leaf<T> {
+    from: T,
+    to: T,
+    /// Linear time along the turn, 0 (flat on the right) to 1 (on the left).
+    t: f32,
+    /// Moving towards the left (a forward turn) or back to the right.
+    forward: bool,
+}
+
+/// Page turns in flight, like flipping through a book: every turn launches
+/// its own leaf, a quick turn back catches the leaf still in the air, and the
+/// leaves speed up when several are moving.
+///
+/// Leaf `i` turns from spread `from` to `to`, and `leaves[i].to ==
+/// leaves[i + 1].from`. Leaves heading left always come before the ones
+/// heading back right, so the spread shown once they all settle is the
+/// boundary between the two groups.
+pub struct Flips<T> {
+    leaves: std::collections::VecDeque<Leaf<T>>,
+    last: Option<f64>,
+}
+
+impl<T> Default for Flips<T> {
+    fn default() -> Self {
+        Self { leaves: Default::default(), last: None }
+    }
+}
+
+impl<T: Copy + PartialEq> Flips<T> {
+    pub fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.leaves.clear();
+        self.last = None;
+    }
+
+    /// The spread shown once every leaf has settled.
+    fn settles_on(&self) -> Option<T> {
+        let k = self.leaves.iter().take_while(|l| l.forward).count();
+        if k > 0 { Some(self.leaves[k - 1].to) } else { self.leaves.front().map(|l| l.from) }
+    }
+
+    /// A turn from spread `from` to `to` has just been made.
+    pub fn turn(&mut self, from: T, to: T, forward: bool) {
+        if self.settles_on().is_some_and(|c| c != from) {
+            // Something else moved the page (a jump): start afresh.
+            self.clear();
+        }
+        let k = self.leaves.iter().take_while(|l| l.forward).count();
+        let len = self.leaves.len();
+        // Dev hook: when frozen, stagger the leaves so they all show.
+        let frozen = frozen().map(|a| a as f32);
+        if forward {
+            if let Some(l) = self.leaves.get_mut(k) {
+                // Catch the leaf that is on its way back.
+                l.forward = true;
+            } else if len >= MAX_LEAVES {
+                // Too many in the air: the newest leaf carries this turn too.
+                if let Some(l) = self.leaves.back_mut() {
+                    l.to = to;
+                }
+            } else {
+                let t = frozen.map_or(0.0, |a| (a - 0.2 * len as f32).max(0.02));
+                self.leaves.push_back(Leaf { from, to, t, forward: true });
+            }
+        } else if k > 0 {
+            // Send the last leaf that is still going left back again.
+            self.leaves[k - 1].forward = false;
+        } else if len >= MAX_LEAVES {
+            if let Some(l) = self.leaves.front_mut() {
+                l.from = to;
+            }
+        } else {
+            let t = frozen.map_or(1.0, |a| 1.0 - (a - 0.2 * len as f32).max(0.02));
+            self.leaves.push_front(Leaf { from: to, to: from, t, forward: false });
+        }
+    }
+
+    /// Moves the leaves on to `now`; false once they have all settled.
+    /// `current` is the spread the view shows; if it isn't where the leaves
+    /// are heading, the page was moved some other way and they are dropped.
+    pub fn tick(&mut self, now: f64, current: T) -> bool {
+        if self.settles_on() != Some(current) {
+            self.clear();
+            return false;
+        }
+        let dt = if frozen().is_some() { 0.0 } else { self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.1)) as f32 };
+        self.last = Some(now);
+        let speed = (1.0 + 0.5 * (self.leaves.len() as f32 - 1.0)) / SECS as f32;
+        for l in &mut self.leaves {
+            let step = dt * speed;
+            l.t = (l.t + if l.forward { step } else { -step }).clamp(0.0, 1.0);
+        }
+        while self.leaves.front().is_some_and(|l| l.forward && l.t >= 1.0) {
+            self.leaves.pop_front();
+        }
+        while self.leaves.back().is_some_and(|l| !l.forward && l.t <= 0.0) {
+            self.leaves.pop_back();
+        }
+        if self.leaves.is_empty() {
+            self.last = None;
+        }
+        !self.leaves.is_empty()
+    }
+
+    /// The spreads involved, in order: where the first leaf starts, then
+    /// where each leaf ends.
+    pub fn spreads(&self) -> Vec<T> {
+        self.leaves.front().map(|l| l.from).into_iter().chain(self.leaves.iter().map(|l| l.to)).collect()
+    }
+
+    /// Each leaf's eased progress (0 = flat on the right, 1 = on the left).
+    pub fn progress(&self) -> Vec<f32> {
+        self.leaves.iter().map(|l| ease(l.t)).collect()
+    }
 }
 
 // ----- dragging -----------------------------------------------------------
@@ -517,12 +670,12 @@ pub fn update_grab<T: Copy>(
     GrabEvent::None
 }
 
-/// Dev hook: `BOOK_READER_CURL_DRAG=x,y` (fractions of the leaf) paints a
+/// Dev hook: `KITAP_CURL_DRAG=x,y` (fractions of the leaf) paints a
 /// forward drag with the bottom corner held there, for screenshots.
 pub fn frozen_drag(sheets: &[Rect]) -> Option<Pos2> {
     static AT: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
     let (fx, fy) = (*AT.get_or_init(|| {
-        let v = std::env::var("BOOK_READER_CURL_DRAG").ok()?;
+        let v = std::env::var("KITAP_CURL_DRAG").ok()?;
         let (x, y) = v.split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
     }))?;
@@ -628,6 +781,58 @@ mod tests {
         }
         assert_eq!(done, None);
         assert!(grab.is_none());
+    }
+
+    fn settle(f: &mut Flips<u32>, current: u32) -> f64 {
+        let mut t = 0.0;
+        while f.tick(t, current) && t < 10.0 {
+            t += 0.016;
+        }
+        t
+    }
+
+    #[test]
+    fn quick_turns_fly_together_and_settle() {
+        let mut f = Flips::default();
+        for p in 0..3 {
+            f.turn(p, p + 1, true);
+        }
+        assert_eq!(f.spreads(), vec![0, 1, 2, 3]);
+        assert_eq!(f.settles_on(), Some(3));
+        let t = settle(&mut f, 3);
+        assert!(f.is_empty());
+        // Three leaves together finish sooner than three turns one by one.
+        assert!(t < 3.0 * SECS, "took {t}");
+    }
+
+    #[test]
+    fn turning_back_catches_the_leaf_in_the_air() {
+        let mut f = Flips::default();
+        f.turn(4, 5, true);
+        f.tick(0.0, 5);
+        f.tick(0.2, 5);
+        f.turn(5, 4, false);
+        assert_eq!(f.leaves.len(), 1, "the same leaf goes back");
+        assert_eq!(f.settles_on(), Some(4));
+        settle(&mut f, 4);
+        assert!(f.is_empty());
+        // Back with nothing in the air: a new leaf comes in from the left.
+        f.turn(4, 3, false);
+        assert_eq!(f.spreads(), vec![3, 4]);
+        assert_eq!(f.progress(), vec![1.0]);
+    }
+
+    #[test]
+    fn beyond_the_cap_the_newest_leaf_carries_the_turns() {
+        let mut f = Flips::default();
+        for p in 0..7 {
+            f.turn(p, p + 1, true);
+        }
+        assert_eq!(f.leaves.len(), MAX_LEAVES);
+        assert_eq!(f.spreads(), vec![0, 1, 2, 3, 7]);
+        // A jump elsewhere drops the leaves.
+        assert!(!f.tick(0.0, 42));
+        assert!(f.is_empty());
     }
 
     #[test]

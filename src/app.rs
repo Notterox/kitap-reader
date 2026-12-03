@@ -22,6 +22,7 @@ use crate::pdf::{PdfService, PdfView};
 use crate::textview::TextView;
 use crate::theme;
 use crate::window::WindowState;
+use crate::config::APP_NAME;
 
 const TITLE_BAR_H: f32 = 40.0;
 /// Height of the status line.
@@ -115,8 +116,8 @@ pub struct App {
     debug: DebugHook,
 }
 
-/// Dev aid: `BOOK_READER_SCRIPT` runs keys / commands after start-up, then
-/// `BOOK_READER_SCREENSHOT=out.png` saves a screenshot and quits.
+/// Dev aid: `KITAP_SCRIPT` runs keys / commands after start-up, then
+/// `KITAP_SCREENSHOT=out.png` saves a screenshot and quits.
 /// Script tokens are separated by `;`: a command (`:set fontsize 22`), a search
 /// (`/word`), a key name (`Tab`, `F1`, `Esc`, `Enter`, `Ctrl+R`, `Ctrl+,`) or plain vim keys (`5j`, `gg`).
 #[derive(Default)]
@@ -129,8 +130,8 @@ struct DebugHook {
 impl DebugHook {
     fn from_env() -> Self {
         Self {
-            script: std::env::var("BOOK_READER_SCRIPT").ok(),
-            shot: std::env::var_os("BOOK_READER_SCREENSHOT").map(PathBuf::from),
+            script: std::env::var("KITAP_SCRIPT").ok(),
+            shot: std::env::var_os("KITAP_SCREENSHOT").map(PathBuf::from),
             requested: false,
         }
     }
@@ -1201,7 +1202,7 @@ impl App {
         // Title on the left (not interactive, so it can be dragged).
         let (title, author) = match (&self.doc, reader) {
             (Some(d), true) => (d.title.clone(), d.author.clone()),
-            _ => ("Book Reader".to_string(), None),
+            _ => (APP_NAME.to_string(), None),
         };
         let mut job = egui::text::LayoutJob::default();
         // Over the dark fade the text is white; on the solid library bar it stays quiet.
@@ -1888,8 +1889,8 @@ impl eframe::App for App {
 
         // Window title.
         let title = match (&self.doc, self.screen) {
-            (Some(d), Screen::Reader) => format!("{} — Book Reader", d.title),
-            _ => "Book Reader".to_string(),
+            (Some(d), Screen::Reader) => format!("{} — {APP_NAME}", d.title),
+            _ => APP_NAME.to_string(),
         };
         if title != self.title_shown {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
