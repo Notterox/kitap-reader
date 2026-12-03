@@ -37,8 +37,25 @@ page with its text boxes outlined in red).
 - `KITAP_CONFIG_DIR=<folder>` uses another config folder instead of `%APPDATA%\Kitap Reader`.
 - `KITAP_SCRIPT=":o C:\book.epub;pin;Tab"` runs keys and commands after start-up.
 - `KITAP_SCREENSHOT=out.png` saves a screenshot and quits.
+- `KITAP_FAKE_UPDATE=0.9.0` shows the update notice for that version without asking GitHub
+  (scripted runs with `KITAP_SCRIPT` skip the real check). `KITAP_TEST_UPDATE=owner/repo cargo test
+  live_update_check -- --nocapture` asks GitHub for a repository's latest release.
 - `KITAP_CURL_AT=0.4` freezes page turns at that point of their animation, and
   `KITAP_CURL_DRAG=0.3,0.7` holds the turning corner at that spot (fractions of the page),
   for screenshots of the page curl.
 
 Design notes live in `PRODUCT.md` and `.impeccable/`.
+
+## Releasing
+
+1. Set `version` in `Cargo.toml` and commit.
+2. Tag and push: `git tag v0.2.0` and `git push origin v0.2.0`. The tag must match the version.
+3. `.github/workflows/release.yml` tests, builds `kitap-reader.exe`, builds the installer from
+   `installer/kitap-reader.iss` with Inno Setup, and publishes a GitHub release with the
+   installer, the bare exe and `SHA256SUMS.txt`. Running the workflow by hand builds the same files
+   as a run artifact without a release.
+
+The installer installs per user by default and runs `kitap-reader.exe --register` (the "Open with"
+entries) when that box is ticked; the uninstaller runs `--unregister`. The update check in the app
+reads the latest release from `Notterox/kitap-reader` (`REPO` in `src/update.rs`). Neither the exe
+nor the installer is code-signed, so Windows SmartScreen warns on first run.

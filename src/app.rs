@@ -27,6 +27,8 @@ use crate::config::APP_NAME;
 const TITLE_BAR_H: f32 = 40.0;
 /// Height of the status line.
 const STATUS_H: f32 = 28.0;
+/// How long the update notice stays (longer while the mouse is on it).
+const UPDATE_NOTICE_SECS: f64 = 15.0;
 /// The top controls show while the mouse is this close to the top edge…
 const TOP_ZONE: f32 = 110.0;
 /// …and the scrubber while it is this close to the bottom edge.
@@ -114,6 +116,10 @@ pub struct App {
     decorations_shown: Option<bool>,
     title_shown: String,
     debug: DebugHook,
+    /// The startup update check, while it runs.
+    update_check: Option<std::sync::mpsc::Receiver<Option<crate::update::Release>>>,
+    /// A newer release, and when its notice goes away (unless hovered).
+    update: Option<(crate::update::Release, f64)>,
 }
 
 /// Dev aid: `KITAP_SCRIPT` runs keys / commands after start-up, then
@@ -186,7 +192,14 @@ impl App {
             decorations_shown: None,
             title_shown: String::new(),
             debug: DebugHook::from_env(),
+            update_check: None,
+            update: None,
         };
+        // Scripted dev runs stay offline unless a fake update is asked for.
+        let fake_update = std::env::var_os("KITAP_FAKE_UPDATE").is_some();
+        if fake_update || (app.settings.app.check_updates && app.debug.script.is_none()) {
+            app.update_check = Some(crate::update::check(ctx.clone()));
+        }
         // Started by double-clicking a file (file association) or from a shell;
         // otherwise the app always starts on the library.
         if let Some(path) = initial {
@@ -909,7 +922,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Your library is empty").size(22.0).family(fonts::family(true, false)));
                 ui.add_space(6.0);
-                ui.label(RichText::new("Open a book or drop a PDF, EPUB, FB2, MOBI or TXT file here.").color(theme::TEXT2));
+                ui.label(RichText::new("Open a book or drop a PDF, DjVu, EPUB, FB2, MOBI or TXT file here.").color(theme::TEXT2));
                 ui.add_space(16.0);
                 if pill_button(ui, "Open a book…", true).clicked() {
                     self.open_dialog(&ctx);
@@ -1661,6 +1674,7 @@ impl App {
             ui.checkbox(&mut a.status_always, "Always show the status line while reading (Ctrl+N)");
             ui.checkbox(&mut a.smooth_scroll, "Smooth scrolling for keys");
             ui.checkbox(&mut a.custom_title_bar, "Dark custom title bar");
+            ui.checkbox(&mut a.check_updates, "Check for updates when the app starts");
             ui.horizontal(|ui| {
                 ui.label("Interface size");
                 egui::ComboBox::from_id_salt("ui-scale").selected_text(format!("{:.0}%", a.ui_scale * 100.0)).show_ui(ui, |ui| {
@@ -1691,6 +1705,60 @@ impl App {
                 }
             }
             let _ = &ctx;
+        }
+    }
+
+    /// A small card in the bottom-right corner: a newer version is out, with a
+    /// link to its release page. It fades out on its own, stays while the mouse
+    /// is on it, and × closes it until the next start.
+    fn update_notice(&mut self, ctx: &egui::Context, now: f64, bottom_gap: f32) {
+        let Some((release, until)) = self.update.clone() else { return };
+        let visible = ctx.animate_bool_with_time(Id::unique("update-notice"), now < until, 0.35);
+        if visible <= 0.0 && now >= until {
+            self.update = None;
+            return;
+        }
+        if now < until {
+            ctx.request_repaint_after(Duration::from_secs_f64(until - now + 0.05));
+        }
+        let screen = ctx.content_rect();
+        let mut close = false;
+        let mut hovered = false;
+        egui::Area::new(Id::unique("update-notice-area"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -bottom_gap))
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                ui.set_opacity(visible);
+                let r = overlay_frame(12).inner_margin(Margin { left: 16, right: 8, top: 10, bottom: 10 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(format!("{APP_NAME} {} is out", release.version)).color(theme::TEXT));
+                            ui.label(RichText::new(format!("You have {}", crate::update::current_version())).small().color(theme::TEXT3));
+                        });
+                        ui.add_space(12.0);
+                        if filled_pill(ui, "Download", fonts::ui_strong(), 30.0, [theme::TEXT, Color32::from_rgb(0xF6, 0xF5, 0xF3)], theme::BG, Color32::from_rgb(0x1F, 0x1F, 0x1F))
+                            .on_hover_text(&release.url)
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(&release.url));
+                            close = true;
+                        }
+                        if small_text_button(ui, "×", 18.0, "Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                hovered = r.response.contains_pointer() || ui.rect_contains_pointer(r.response.rect);
+            });
+        if let Some(u) = &mut self.update {
+            if close {
+                u.1 = now.min(u.1);
+            } else if hovered && now < u.1 {
+                // Keep it while the mouse is on it.
+                u.1 = u.1.max(now + 3.0);
+            }
         }
     }
 
@@ -1861,6 +1929,18 @@ impl eframe::App for App {
         self.fonts.install(&ctx, &self.settings.text.font);
         self.run_debug_hook(&ctx);
         let now = Self::now(&ctx);
+
+        // Update check result: a quiet notice in the corner.
+        if let Some(rx) = &self.update_check {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.update = found.map(|r| (r, now + UPDATE_NOTICE_SECS));
+                    self.update_check = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_check = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         // PDF worker results.
         if let Some(service) = &self.pdf {
@@ -2062,6 +2142,10 @@ impl eframe::App for App {
         // Hide the mouse cursor while reading with the controls hidden.
         if reading && top_ctl == 0.0 && bottom_ctl == 0.0 && !moved {
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+
+        if self.update.is_some() {
+            self.update_notice(&ctx, now, if reading { STATUS_H + 16.0 } else { 28.0 + 16.0 });
         }
 
         if self.settings.app.custom_title_bar {

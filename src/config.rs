@@ -181,6 +181,8 @@ pub struct AppSettings {
     pub two_pages: bool,
     /// Page turn animation in paged mode.
     pub page_turn: PageTurn,
+    /// Ask GitHub for a newer release when the app starts.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -228,6 +230,7 @@ impl Default for AppSettings {
             custom_title_bar: true,
             two_pages: true,
             page_turn: PageTurn::Curl,
+            check_updates: true,
         }
     }
 }

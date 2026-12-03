@@ -14,9 +14,12 @@
 
 ## Download
 
-Get `kitap-reader.exe` from the [latest release](../../releases/latest) and run it. It needs 64-bit Windows 10 or 11.
+From the [latest release](../../releases/latest), for 64-bit Windows 10 or 11:
 
-To have it in Explorer's "Open with" menu, use Settings › *Library, startup and keys* › *Add to Explorer's "Open with" menu*.
+- `kitap-reader-<version>-setup.exe` installs Kitap for your user account (no admin rights), adds it to the Start menu and, if you leave the box ticked, to Explorer's "Open with" menu.
+- `kitap-reader.exe` is the same app without an installer: put it anywhere and run it. To add it to "Open with", use Settings › *Library, startup and keys* › *Add to Explorer's "Open with" menu*.
+
+When the app starts it asks GitHub whether a newer version is out and, if so, shows a small notice with a download link. Turn this off in Settings › *Library, startup and keys*.
 
 ## Keys
 

@@ -17,6 +17,7 @@ mod library;
 mod paint;
 mod pdf;
 mod textview;
+mod update;
 mod theme;
 mod window;
 
@@ -25,6 +26,19 @@ use std::sync::Arc;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    // The installer runs `--register` / `--unregister` to add or remove the
+    // "Open with" entries, then the app exits without opening a window.
+    #[cfg(windows)]
+    for (flag, action) in [("--register", assoc::register as fn() -> std::io::Result<()>), ("--unregister", assoc::unregister)] {
+        if std::env::args().skip(1).any(|a| a == flag) {
+            if let Err(e) = action() {
+                log::error!("{flag} failed: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
 
     // A file passed on the command line (e.g. by double-clicking it in Explorer).
     let initial: Option<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).find(|p| !p.to_string_lossy().starts_with("--"));

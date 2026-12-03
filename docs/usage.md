@@ -59,6 +59,13 @@ Settings › *Library, startup and keys* › **Add to Explorer's "Open with" men
 registers the reader for the supported extensions under `HKEY_CURRENT_USER` (no admin rights).
 Windows then lets you pick it as the default app in *Settings › Apps › Default apps*.
 
+## Updates
+
+When the app starts it asks GitHub for the latest release of Kitap Reader. If it is newer than the
+one you run, a notice in the bottom-right corner links to its download page; it fades out after a
+few seconds, or click × to close it. The request carries only the app's name and version. Turn it
+off with Settings › *Library, startup and keys* › **Check for updates when the app starts**.
+
 ## Where things are stored
 
 `%APPDATA%\Kitap Reader\config\`: `settings.toml`, `library.json`, `window.json` (window size,
