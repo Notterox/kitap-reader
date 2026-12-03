@@ -121,6 +121,14 @@ impl PdfService {
     }
 }
 
+/// PDFium built into the executable (see build.rs), so the app is one file.
+#[cfg(embedded_pdfium)]
+const EMBEDDED_PDFIUM: Option<&[u8]> = Some(include_bytes!(env!("KITAP_PDFIUM_DLL")));
+#[cfg(not(embedded_pdfium))]
+const EMBEDDED_PDFIUM: Option<&[u8]> = None;
+
+/// Finds PDFium: a pdfium.dll next to the program wins (a newer one can be
+/// dropped in), then the copy built into the program, then the system one.
 fn bind_pdfium() -> Result<Pdfium, String> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -137,9 +145,42 @@ fn bind_pdfium() -> Result<Pdfium, String> {
                 .map_err(|e| format!("cannot load {}: {e}", lib.display()));
         }
     }
+    if let Some(bytes) = EMBEDDED_PDFIUM {
+        let lib = extract_embedded(bytes)?;
+        return Pdfium::bind_to_library(&lib)
+            .map(Pdfium::new)
+            .map_err(|e| format!("cannot load {}: {e}", lib.display()));
+    }
     Pdfium::bind_to_system_library()
         .map(Pdfium::new)
         .map_err(|_| "pdfium.dll was not found next to the program; PDF files cannot be opened".to_string())
+}
+
+/// Writes the built-in PDFium out once, named by its content hash, to
+/// `%LOCALAPPDATA%\Kitap Reader\cache`; later starts reuse it. Windows can
+/// only load a DLL from a file.
+fn extract_embedded(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let dir = directories::ProjectDirs::from("", "", crate::config::APP_NAME)
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let lib = dir.join(format!("pdfium-{hash:016x}.dll"));
+    if std::fs::metadata(&lib).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        return Ok(lib);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Write under a unique name, then move into place, so two app windows
+    // starting at once never load a half-written file.
+    let tmp = dir.join(format!("pdfium-{hash:016x}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if std::fs::rename(&tmp, &lib).is_err() {
+        // Another instance won the race and may have the DLL loaded.
+        let _ = std::fs::remove_file(&tmp);
+        if !lib.exists() {
+            return Err(format!("cannot write {}", lib.display()));
+        }
+    }
+    Ok(lib)
 }
 
 fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {

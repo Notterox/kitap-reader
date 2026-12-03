@@ -30,8 +30,12 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-pdfium.ps1   # downloads 
 cargo run --release -- "C:\path\to\book.epub"
 ```
 
-`build.rs` copies `vendor/pdfium/pdfium.dll` next to the executable. When shipping, keep
-`pdfium.dll` in the same folder as `kitap-reader.exe`. Without it everything except PDF works.
+The result is a single self-contained `target\release\kitap-reader.exe`: nothing else to ship.
+- `build.rs` builds `vendor/pdfium/pdfium.dll` into the exe; on first use it is written once to
+  `%LOCALAPPDATA%\Kitap Reader\cache` and loaded from there. A `pdfium.dll` placed next to the
+  exe takes precedence (to try a newer PDFium). Built without the DLL, everything but PDF works.
+- `.cargo/config.toml` links the C runtime statically, so the Visual C++ Redistributable is not
+  needed. The exe relies only on DLLs that ship with Windows 10 and later.
 
 The app icon lives in `assets/icon/kitap.svg`. `python scripts/make_icon.py` (needs `resvg` and
 Pillow) renders it into `kitap.ico`, which `build.rs` embeds in the .exe for Explorer and the
