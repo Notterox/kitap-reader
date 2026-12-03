@@ -1,110 +1,53 @@
-# Kitap Reader
+<h1 align="center"><img src="assets/icon/kitap.svg" width="64" height="64" alt="" align="middle">&nbsp;Kitap Reader</h1>
 
-A quiet, fast desktop reader for books and PDFs, written in Rust with
-[egui](https://github.com/emilk/egui). Windows first. (*Kitap* is Turkish for "book".)
+<p align="center"><i>A simple and clean reader for ebooks and PDFs.</i></p>
 
-- **Formats:** PDF (via PDFium), EPUB 2/3, FB2 and `.fb2.zip`/`.fbz`, MOBI/AZW/AZW3 (no DRM), HTML, TXT
-  (UTF-8, UTF-16 and legacy encodings such as windows-1251 are detected).
-- **Keyboard first, mouse friendly:** zathura/vim keys, and every action is also a visible control.
-  At rest you see only the page; move the mouse to the top edge and the controls fade in as a
-  floating island, to the bottom edge for the status line and position scrubber (Ctrl+N keeps the
-  status line visible).
-- **Covers:** the library shows each book's cover: the EPUB cover image, FB2 coverpage, a
-  picture the book opens with, or a PDF's first page (thumbnails cached in the config folder).
-- **Remembers your place** in every book. Books you open from inside the app go on the
-  library shelf; books opened by double-clicking in Explorer are not added unless you enable
-  it (your place is remembered either way).
-- **Pages or scrolling:** books open in pages by default and PDFs scroll; switch either with `p`.
-  On a wide window you get a two-page spread (books narrow their column a little for it;
-  PDFs show the cover alone, then 2–3, 4–5, …). Pages turn with a paper-like curl you can also
-  drag with the mouse (or a quick slide, or no animation).
-- **Your look:** the window is always dark; the page is white or dark (Ctrl+R).
-  Books: any installed font, size, line spacing, column width, justification.
-  PDFs: per page-colour filters (recolor with your own ink/paper colours, invert keeping image
-  colours, invert, sepia, grayscale) plus brightness and contrast.
+<!-- Page-turn video goes here. -->
 
-## Build
+## What it does
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\fetch-pdfium.ps1   # downloads pdfium.dll into vendor\pdfium
-cargo run --release -- "C:\path\to\book.epub"
-```
+- Opens EPUB, FB2 and `.fbz`, MOBI and AZW3 (without DRM), PDF, DjVu, HTML and plain text.
+- Keyboard navigation: `j`/`k`, `gg`/`G`, `/` to search, marks, a `:` command line.
+- Night filters for PDFs and DjVu.
+- Page modes for ebooks: continuous scroll, single- and two-page layouts.
+- Single executable.
 
-The result is a single self-contained `target\release\kitap-reader.exe`: nothing else to ship.
-- `build.rs` builds `vendor/pdfium/pdfium.dll` into the exe; on first use it is written once to
-  `%LOCALAPPDATA%\Kitap Reader\cache` and loaded from there. A `pdfium.dll` placed next to the
-  exe takes precedence (to try a newer PDFium). Built without the DLL, everything but PDF works.
-- `.cargo/config.toml` links the C runtime statically, so the Visual C++ Redistributable is not
-  needed. The exe relies only on DLLs that ship with Windows 10 and later.
+## Download
 
-The app icon lives in `assets/icon/kitap.svg`. `python scripts/make_icon.py` (needs `resvg` and
-Pillow) renders it into `kitap.ico`, which `build.rs` embeds in the .exe for Explorer and the
-taskbar, and `kitap-256.png`, the window icon.
+Get `kitap-reader.exe` from the [latest release](../../releases/latest) and run it. It needs 64-bit Windows 10 or 11.
+
+To have it in Explorer's "Open with" menu, use Settings › *Library, startup and keys* › *Add to Explorer's "Open with" menu*.
 
 ## Keys
 
+`F1` in the app lists every key. The most used:
+
 | Keys | Action |
 |---|---|
-| `j` `k` `↓` `↑` | scroll (smooth; counts work: `5j`) |
-| `Space` `Shift+Space`, `J` `K`, `Ctrl+F` `Ctrl+B` | next / previous page |
-| `Ctrl+D` `Ctrl+U` | half page down / up |
-| `gg` `G`, `42G` `:42` | start, end, page 42 (PDF) or 42 % (books) |
-| `]]` `[[` | next / previous chapter |
+| `Space` `Shift+Space`, `j` `k` | next / previous page (or scroll) |
 | `Tab` | contents |
-| `/` `?` `n` `N` | search forward / backward, next, previous |
-| `ma` `'a` `''` | set mark *a*, jump to it, jump back |
-| drag, double/triple-click, `Ctrl+C` `y` | select text (word, paragraph or PDF line), copy it |
-| `v` / `V`, then `h j k l w b 0 $ { } o`, `y` | visual mode: select with the keyboard (`V` starts with the whole paragraph / line), `y` copies |
-| `+` `-` `Ctrl+wheel` | zoom (PDF) or text size (books) |
-| `s` `a` `h` `l` | fit width, fit page, scroll sideways (PDF) |
+| `/` `n` `N` | search, next, previous match |
 | `Ctrl+R` | white / dark page |
 | `p`, `d` | pages or scrolling, two pages side by side |
-| `o` `Ctrl+O`, `b`, `Ctrl+,` | open a file, library, settings |
-| `Ctrl+N`, `F11`, `F1` | always show status line, full screen, key help |
-| `q` | quit |
+| `b`, `o`, `Ctrl+,` | library, open a file, settings |
 
-Commands (`:`): `open [path]`, `set fontsize 20`, `set font Georgia`, `set width 70`,
-`set spacing 1.8`, `set layout pages|scroll`, `set twopages` / `notwopages`, `set turn curl|slide|none`, `set justify` / `nojustify`, `set pdf-filter recolor|keep-colors|invert|sepia|grayscale|off`,
-`set zoom width|page|150`, `dark`, `white`, `toc`, `library`, `settings`, `register`, `help`, `q`.
+The full list of keys, commands and mouse actions is in [docs/usage.md](docs/usage.md).
 
-In page mode `j`/`k`, arrows, Space and the wheel (one notch, one page) turn pages.
-Ctrl+wheel changes the text size by about one point per notch.
-Selecting: drag over text in books and PDFs; double-click selects a word, triple-click a
-paragraph (a line in PDFs); right-click the selection to copy or search for it. In PDFs a drag
-that starts off the text, or with the middle button, pans instead.
-Mouse: wheel scrolls, Ctrl+wheel zooms, drag pans PDFs, click the left/right edge of the page
-to turn pages and the centre to keep the controls visible. The scrubber in the status bar
-jumps anywhere in the book.
+## Build from source
 
-Page turns (paged layout) curl like paper by default (`set turn curl|slide|none`, or
-Reading settings › Layout › Turn). With the curl, grab a page by its outer edge and drag it
-over: the corner follows the mouse; let go past a third of the way (or flick) to turn, or
-earlier to let it fall back. The right page's edge turns forward, the left edge turns back,
-and the corner lifts a little when the mouse comes near it. Quick turns (holding a key, fast
-clicks) send several leaves flying at once and speed them up; turning back while a leaf is still
-in the air sends that same leaf back.
+```powershell
+cargo build --release
+```
 
-## Explorer integration
+Details, tests and developer hooks are in [docs/development.md](docs/development.md).
 
-Settings › *Library, startup and keys* › **Add to Explorer's “Open with” menu** (or `:register`)
-registers the reader for the supported extensions under `HKEY_CURRENT_USER` (no admin rights).
-Windows then lets you pick it as the default app in *Settings › Apps › Default apps*.
+## Limits
 
-## Where things are stored
+- Windows only for now. The code is mostly portable, but Linux and macOS builds are untested.
+- Books with DRM cannot be opened. That covers most books bought from Kindle, Kobo, Google Play or Apple Books, and library loans; Kitap reports the DRM instead of showing scrambled text.
+- A book's own fonts, sizes, colours and margins are ignored, so that your settings and the dark page work in every book. Floats, tables and other layout are simplified.
 
-`%APPDATA%\Kitap Reader\config\`: `settings.toml`, `library.json`, `window.json` (window size,
-position and maximized state) and `covers\` (library thumbnails). Data from before the rename
-(`%APPDATA%\BookReader`) is moved over on the first start, and an existing “Open with”
-registration is switched to the new name.
+## License
 
-The app always starts on the library; a book opens straight away only when it was passed to the
-app (double-clicked in Explorer, “Open with”, or given on the command line).
-Set `KITAP_CONFIG_DIR` to use another folder (handy for testing).
+[MIT](LICENSE). The libraries compiled into the exe keep their own licences, mostly MIT and Apache-2.0, with a few under MPL-2.0; egui's built-in fonts are under the SIL Open Font License and the Ubuntu Font Licence.
 
-## Development
-
-`cargo test` runs the parser, key-handling, filter and layout tests.
-`KITAP_SCRIPT=":o C:\book.epub;pin;Tab"` runs keys/commands after start-up and
-`KITAP_SCREENSHOT=out.png` saves a screenshot and quits.
-
-Design notes live in `PRODUCT.md` and `.impeccable/`.

@@ -3,6 +3,7 @@ name = "kitap-reader"
 version = "0.1.0"
 edition = "2024"
 description = "A keyboard-driven (vim-style) and mouse-friendly e-book and PDF reader"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"

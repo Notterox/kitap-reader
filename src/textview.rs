@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::text::{CCursor, LayoutJob, LayoutSection, TextFormat};
 use egui::{Align, Color32, FontFamily, FontId, Galley, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 
-use crate::book::{Block, BlockKind, TextBook};
+use crate::book::{Block, BlockKind, SpanStyle, TextBook};
 use crate::config::{PageTurn, Settings};
 use crate::fonts;
 use crate::keys::{Action, CaretMove};
@@ -514,6 +514,7 @@ impl TextView {
             BlockKind::Epigraph => (0.92, false, true, false, st.col_w * 0.35, 0.0, false, false, 0.0, st.para, false),
             BlockKind::Poem => (1.0, false, false, false, 2.5 * st.size, 0.0, false, false, 0.0, 0.0, false),
             BlockKind::Center => (1.0, false, false, true, 0.0, 0.0, false, false, 0.0, st.para, false),
+            BlockKind::Right => (1.0, false, false, false, 0.0, 0.0, false, false, 0.0, st.para, false),
             BlockKind::Code => (0.85, false, false, false, st.size, 0.0, false, false, st.para, st.para, true),
         };
         let size = (st.size * mul).round();
@@ -522,14 +523,28 @@ impl TextView {
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
-        job.halign = if center { Align::Center } else { Align::LEFT };
+        let right = kind == BlockKind::Right;
+        job.halign = if center {
+            Align::Center
+        } else if right {
+            Align::RIGHT
+        } else {
+            Align::LEFT
+        };
         // Justification is done by `justify_spaces` (egui's own spreads letters).
         job.justify = false;
 
-        let fmt = |span_bold: bool, span_italic: bool, sup: bool, sub: bool, smono: bool, strike: bool, underline: bool, color: Color32| {
+        let fmt = |span: &SpanStyle, small: bool, color: Color32| {
+            let &SpanStyle { bold: span_bold, italic: span_italic, sup, sub, mono: smono, strike, underline, .. } = span;
             let b = bold || span_bold;
             let it = italic || span_italic;
-            let s = if sup || sub { (size * 0.7).round() } else { size };
+            let s = if sup || sub {
+                (size * 0.7).round()
+            } else if small {
+                (size * 0.8).round()
+            } else {
+                size
+            };
             let family = if mono || smono { FontFamily::Monospace } else { fonts::family(b, it) };
             TextFormat {
                 font_id: FontId::new(s, family),
@@ -551,8 +566,16 @@ impl TextView {
         let prefix = 0;
         let mut leading = if indent && st.indent > 0.0 { st.indent } else { 0.0 };
         for span in spans {
-            let s = &span.style;
-            job.append(&span.text, leading, fmt(s.bold, s.italic, s.sup, s.sub, s.mono, s.strike, s.underline, st.fg));
+            if span.style.small_caps {
+                // Lowercase letters become smaller capitals; the character count
+                // stays the same, so selection and search line up.
+                for (small, run) in small_caps_runs(&span.text) {
+                    job.append(&run, leading, fmt(&span.style, small, st.fg));
+                    leading = 0.0;
+                }
+            } else {
+                job.append(&span.text, leading, fmt(&span.style, false, st.fg));
+            }
             leading = 0.0;
         }
 
@@ -576,7 +599,13 @@ impl TextView {
                 galley = ctx.fonts_mut(|f| f.layout_job(j));
             }
         }
-        let x = if center { inset_l + wrap / 2.0 } else { inset_l };
+        let x = if center {
+            inset_l + wrap / 2.0
+        } else if right {
+            inset_l + wrap
+        } else {
+            inset_l
+        };
         let top = before + first_pad;
         let height = top + galley.size().y + after + last_pad;
         Laid::Text { galley, x, top, height, prefix }
@@ -1627,6 +1656,24 @@ fn justify_spaces(job: &LayoutJob, galley: &Galley, wrap: f32) -> Option<LayoutJ
         }
     }
     Some(out)
+}
+
+/// Splits small-caps text into runs: `(true, "ERE")` for lowercase letters
+/// set as small capitals, `(false, ...)` for everything else.
+fn small_caps_runs(text: &str) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for c in text.chars() {
+        let mut upper = c.to_uppercase();
+        let (small, c) = match (c.is_lowercase(), upper.next(), upper.next()) {
+            (true, Some(u), None) => (true, u),
+            _ => (false, c),
+        };
+        match runs.last_mut() {
+            Some((s, run)) if *s == small => run.push(c),
+            _ => runs.push((small, c.to_string())),
+        }
+    }
+    runs
 }
 
 fn char_to_byte_range(text: &str, r: Range<usize>) -> Option<Range<usize>> {

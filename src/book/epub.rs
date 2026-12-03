@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use scraper::node::Element;
 
 use super::html::{HtmlConverter, decode_data_uri};
@@ -47,6 +47,9 @@ struct ManifestItem {
 pub fn load(path: &Path) -> Result<TextBook> {
     let file = File::open(path)?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file)).context("not a valid EPUB (zip) file")?;
+    if let Some(drm) = drm_scheme(&mut zip) {
+        bail!("this book is DRM-protected ({drm}), so only the store's or library's own app can open it");
+    }
 
     // container.xml → OPF path
     let container = read_entry_lenient(&mut zip, "META-INF/container.xml")
@@ -108,6 +111,17 @@ pub fn load(path: &Path) -> Result<TextBook> {
         }
     }
 
+    // Stylesheets, read up front so the converter can use them while the
+    // image resolver holds the archive.
+    let css: HashMap<String, String> = manifest
+        .values()
+        .filter(|m| m.media_type == "text/css" || m.href.to_ascii_lowercase().ends_with(".css"))
+        .filter_map(|m| {
+            let data = read_entry_lenient(&mut zip, &m.href)?;
+            Some((m.href.clone(), String::from_utf8_lossy(&data).trim_start_matches('\u{feff}').to_owned()))
+        })
+        .collect();
+
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut chapter_start: HashMap<String, usize> = HashMap::new();
     let mut anchors: HashMap<String, usize> = HashMap::new();
@@ -144,9 +158,10 @@ pub fn load(path: &Path) -> Result<TextBook> {
             }
             Some(full)
         };
-        let mut conv = HtmlConverter::new(&mut resolver);
+        let mut conv = HtmlConverter::new(&mut resolver).with_css(|path| css.get(path).cloned());
         for (href, text) in chapter_data {
             *dir_cell.borrow_mut() = parent_dir(&href).to_owned();
+            conv.doc_dir = parent_dir(&href).to_owned();
             chapter_start.insert(href.clone(), conv.b.next_index());
             conv.anchors.clear();
             conv.convert(&text);
@@ -211,6 +226,30 @@ pub fn load(path: &Path) -> Result<TextBook> {
         book.toc_from_headings();
     }
     Ok(book)
+}
+
+/// Names the DRM scheme when the book's content is encrypted. Font
+/// obfuscation also uses `encryption.xml`, but only scrambles embedded fonts.
+fn drm_scheme(zip: &mut Archive) -> Option<&'static str> {
+    const FONT_OBFUSCATION: &[&str] = &["http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"];
+    let has = |zip: &Archive, name: &str| zip.file_names().filter_map(Result::ok).any(|n| n.trim_start_matches('/').eq_ignore_ascii_case(name));
+    let scheme = if has(zip, "META-INF/license.lcpl") {
+        "Readium LCP"
+    } else if has(zip, "META-INF/rights.xml") {
+        "Adobe"
+    } else if has(zip, "META-INF/sinf.xml") {
+        "Apple FairPlay"
+    } else {
+        "unknown scheme"
+    };
+    let data = read_entry_lenient(zip, "META-INF/encryption.xml")?;
+    let text = super::decode_xml(&data);
+    let doc = roxmltree::Document::parse_with_options(&text, xml_options()).ok()?;
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "EncryptionMethod")
+        .filter_map(|n| n.attribute("Algorithm"))
+        .any(|alg| !FONT_OBFUSCATION.contains(&alg))
+        .then_some(scheme)
 }
 
 fn parse_ncx(text: &str, dir: &str, target_of: &dyn Fn(&str) -> Option<usize>) -> Vec<TocEntry> {
@@ -296,5 +335,89 @@ fn resolve_href(dir: &str, href: &str) -> String {
         Some((file, frag)) if file.is_empty() => format!("{dir}#{frag}"),
         Some((file, frag)) => format!("{}#{frag}", resolve_path(dir, file)),
         None => resolve_path(dir, href),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Block, BlockKind};
+
+    fn zip_with(dir: &std::path::Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (n, body) in files {
+            w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn drm_is_reported_but_font_obfuscation_is_not() {
+        let enc = |alg: &str| {
+            format!(r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+                <enc:EncryptedData><enc:EncryptionMethod Algorithm="{alg}"/>
+                <enc:CipherData><enc:CipherReference URI="OEBPS/ch1.xhtml"/></enc:CipherData></enc:EncryptedData></encryption>"#)
+        };
+        let dir = std::env::temp_dir().join(format!("kitap-drm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adobe = enc("http://www.w3.org/2001/04/xmlenc#aes128-cbc");
+        let path = zip_with(&dir, "adobe.epub", &[("META-INF/encryption.xml", &adobe), ("META-INF/rights.xml", "<rights/>")]);
+        let err = super::load(&path).err().expect("a DRM book must not open").to_string();
+        assert!(err.contains("DRM-protected (Adobe)"), "{err}");
+        // Only fonts obfuscated: not DRM, so loading goes on (and fails later on the missing container).
+        let fonts = enc("http://www.idpf.org/2008/embedding");
+        let path = zip_with(&dir, "fonts.epub", &[("META-INF/encryption.xml", &fonts)]);
+        let err = super::load(&path).err().unwrap().to_string();
+        assert!(!err.contains("DRM"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `KITAP_TEST_EPUB=<a.epub;b.epub> cargo test epub_css_report -- --nocapture`
+    /// prints how many spans and blocks the book's CSS styled.
+    #[test]
+    fn epub_css_report() {
+        let Ok(paths) = std::env::var("KITAP_TEST_EPUB") else { return };
+        for path in paths.split(';') {
+            let t = std::time::Instant::now();
+            let book = match super::load(std::path::Path::new(path)) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("{path}: {e}");
+                    continue;
+                }
+            };
+            let ms = t.elapsed().as_millis();
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            let mut samples = std::collections::BTreeMap::<String, Vec<String>>::new();
+            for b in &book.blocks {
+                let Block::Text { kind, spans } = b else { continue };
+                *counts.entry(format!("{kind:?}")).or_default() += 1;
+                if matches!(kind, BlockKind::Right | BlockKind::Center | BlockKind::Plain) {
+                    let s = samples.entry(format!("{kind:?}")).or_default();
+                    if s.len() < 4 {
+                        s.push(b.plain_text().chars().take(50).collect());
+                    }
+                }
+                for sp in spans {
+                    let st = sp.style;
+                    for (name, on) in [("italic", st.italic), ("bold", st.bold), ("small_caps", st.small_caps), ("sup", st.sup), ("mono", st.mono)] {
+                        if on {
+                            *counts.entry(format!("span:{name}")).or_default() += 1;
+                            let s = samples.entry(name.to_owned()).or_default();
+                            if s.len() < 4 {
+                                s.push(sp.text.chars().take(40).collect());
+                            }
+                        }
+                    }
+                }
+            }
+            println!("\n{path} ({ms} ms, {} blocks)\n  {counts:?}", book.blocks.len());
+            for (k, v) in samples {
+                println!("  {k}: {v:?}");
+            }
+        }
     }
 }

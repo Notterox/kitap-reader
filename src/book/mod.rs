@@ -4,6 +4,7 @@
 //! text view lays out itself. That keeps fonts, sizes, colors and margins fully
 //! under the user's control, independent of the publisher's CSS.
 
+pub mod css;
 pub mod epub;
 pub mod fb2;
 pub mod html;
@@ -24,6 +25,7 @@ pub struct SpanStyle {
     pub sub: bool,
     pub strike: bool,
     pub underline: bool,
+    pub small_caps: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,7 @@ pub enum BlockKind {
     Epigraph,
     Poem,
     Center,
+    Right,
     Code,
     /// Paragraph without first-line indent (list items, table cells, notes, ...).
     Plain,
