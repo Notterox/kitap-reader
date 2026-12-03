@@ -2,6 +2,8 @@
 //! on Android the app is this library, loaded by a NativeActivity, which
 //! calls `android_main`.
 
+#[cfg(target_os = "android")]
+mod android;
 mod app;
 #[cfg(windows)]
 mod assoc;
@@ -87,6 +89,7 @@ pub fn run_desktop() -> eframe::Result {
 #[unsafe(no_mangle)]
 fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("kitap"));
+    android::set_app(&android_app);
     // Settings and the library live in the app's private storage; books are
     // read from its external folder (Android/data/<package>/files/Books),
     // which needs no storage permission.

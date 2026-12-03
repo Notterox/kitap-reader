@@ -669,6 +669,13 @@ pub struct PdfView {
     selecting: bool,
     panning: bool,
     pending_tap: Option<(egui::Pos2, f64)>,
+    /// Touch: a flicked scroll still gliding.
+    fling: crate::input::Fling,
+    /// Touch: how far the current drag has gone (egui forgets it when the finger lifts).
+    swipe: Vec2,
+    /// Touch: the word a long press selected, where the finger was, and
+    /// whether it has moved off since (then it extends the selection).
+    touch_word: Option<crate::input::TouchWord<(usize, usize)>>,
     /// False while the window is being moved or resized (see `App::block_pointer`).
     pub input_enabled: bool,
     /// Keyboard selection: (anchor, caret, remembered x for up/down), as (page, char).
@@ -731,6 +738,9 @@ impl PdfView {
             selecting: false,
             panning: false,
             pending_tap: None,
+            fling: Default::default(),
+            swipe: Vec2::ZERO,
+            touch_word: None,
             input_enabled: true,
             visual: None,
             visual_start: None,
@@ -1136,7 +1146,11 @@ impl PdfView {
         }
         self.view_rect = rect;
         self.process_visual(service);
-        if let Some(pan) = self.pointer_input(ui, &resp, rect, settings, 0.2, &mut events) {
+        let glide = self.fling.step(ui.ctx());
+        if glide != Vec2::ZERO {
+            self.scroll_by(-glide);
+        }
+        if let Some(pan) = self.pointer_input(ui, &resp, rect, settings, 0.2, false, &mut events) {
             match pan {
                 Ok(d) => self.scroll_by(-d),
                 Err(Tap::Prev) => {
@@ -1491,25 +1505,30 @@ impl PdfView {
         }
     }
 
-    pub fn selection_summary(&self) -> Option<String> {
+    pub fn selection_summary(&self, touch: bool) -> Option<String> {
         if self.in_visual() {
             let words = self.selected_text().map(|t| t.split_whitespace().count()).unwrap_or(0);
             return Some(format!("-- VISUAL --   {words} words · h j k l w b 0 $ move · y copies · Esc ends"));
         }
         let words = self.selected_text()?.split_whitespace().count();
-        Some(if words == 1 { "1 word selected · Ctrl+C copies".to_string() } else { format!("{words} words selected · Ctrl+C copies") })
+        let hint = if touch { "" } else { " · Ctrl+C copies" };
+        Some(if words == 1 { format!("1 word selected{hint}") } else { format!("{words} words selected{hint}") })
     }
 
     /// Drag on text selects, drag elsewhere (or with the middle button) pans;
     /// double-click selects a word, triple-click a line, a click turns pages or
     /// shows the controls. Returns a pan delta or a tap.
-    fn pointer_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, settings: &Settings, edge: f32, events: &mut ViewEvents) -> Option<Result<Vec2, Tap>> {
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, settings: &Settings, edge: f32, swipe: bool, events: &mut ViewEvents) -> Option<Result<Vec2, Tap>> {
         use egui::PointerButton::{Middle, Primary};
         if !self.input_enabled {
             self.selecting = false;
             self.panning = false;
             self.pending_tap = None;
             return None;
+        }
+        if crate::input::touch_mode(ui.ctx()) {
+            return self.touch_input(ui, resp, rect, settings, edge, swipe, events);
         }
         let now = ui.input(|i| i.time);
         let mut out = None;
@@ -1590,6 +1609,12 @@ impl PdfView {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
         }
+        self.selection_menu(resp, events);
+        out
+    }
+
+    /// The selection's menu: right-click, or a long press on a touch screen.
+    fn selection_menu(&self, resp: &egui::Response, events: &mut ViewEvents) {
         if let Some(text) = self.selected_text() {
             resp.context_menu(|ui| {
                 if ui.button("Copy").clicked() {
@@ -1603,6 +1628,81 @@ impl PdfView {
                 }
             });
         }
+    }
+
+    /// Touch: a drag pans (and flicks keep scrolling); with `swipe` (pages
+    /// that fit the width) a sideways swipe turns the page instead. A tap
+    /// acts at once; a long press selects a word, and the finger then moves
+    /// the selection's end.
+    #[allow(clippy::too_many_arguments)]
+    fn touch_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, settings: &Settings, edge: f32, swipe: bool, events: &mut ViewEvents) -> Option<Result<Vec2, Tap>> {
+        use egui::PointerButton::Primary;
+        let (pressed, down, latest, origin, velocity) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin(), i.pointer.velocity()));
+        if pressed && resp.hovered() {
+            self.fling.stop();
+            self.anim = Vec2::ZERO;
+        }
+        crate::input::wake_for_long_press(ui, resp);
+        let classify = |p: egui::Pos2| {
+            let x = (p.x - rect.left()) / rect.width();
+            if settings.text.click_to_turn && x < edge {
+                Tap::Prev
+            } else if settings.text.click_to_turn && x > 1.0 - edge {
+                Tap::Next
+            } else {
+                Tap::Toggle
+            }
+        };
+        let mut out = None;
+        self.panning = false;
+        if resp.long_touched() {
+            if let Some(p) = origin.and_then(|o| self.hit(o, true)) {
+                self.select_where(p, |c| !(c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_')));
+                self.selecting = true;
+                self.touch_word = self.selection.zip(origin).map(|((a, b), o)| crate::input::TouchWord::new(a, b, o));
+            }
+        }
+        if self.selecting {
+            if let (Some(pos), true) = (latest, down) {
+                let moved = self.touch_word.as_mut().is_some_and(|w| w.moved(pos));
+                if let (true, Some(w), Some(p)) = (moved, self.touch_word, self.hit(pos, false)) {
+                    self.selection = Some(w.extend(p));
+                }
+                if pos.y < rect.top() + 48.0 {
+                    out = Some(Ok(vec2(0.0, 14.0)));
+                } else if pos.y > rect.bottom() - 48.0 {
+                    out = Some(Ok(vec2(0.0, -14.0)));
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.selecting = false;
+            }
+        } else if resp.dragged_by(Primary) && !swipe {
+            out = Some(Ok(resp.drag_delta()));
+        }
+        if let Some(d) = resp.total_drag_delta() {
+            self.swipe = d;
+        }
+        if resp.drag_stopped() && !self.selecting {
+            let d = std::mem::take(&mut self.swipe);
+            if swipe {
+                if d.x.abs() > crate::input::SWIPE_MIN && d.x.abs() > 1.2 * d.y.abs() {
+                    out = Some(Err(if d.x < 0.0 { Tap::Next } else { Tap::Prev }));
+                }
+            } else if !self.paged {
+                self.fling.start(velocity);
+            }
+        }
+        if resp.clicked() && !resp.long_touched() {
+            if self.ordered_sel().is_some() {
+                self.selection = None;
+            } else if let Some(p) = resp.interact_pointer_pos() {
+                out = Some(Err(classify(p)));
+            }
+        }
+        self.pending_tap = None;
+        self.selection_menu(resp, events);
         out
     }
 
@@ -1754,8 +1854,10 @@ impl PdfView {
             let ctx = ui.ctx().clone();
             let mut grab = self.grab.take();
             // Grabbing waits until quick turns have landed.
-            let (hovered, enabled) = (resp.hovered() && self.flips.is_empty(), self.input_enabled);
-            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, |f| self.curl_neighbor(f));
+            let (hovered, enabled) = (resp.hovered() && self.flips.is_empty(), self.input_enabled && !self.selecting);
+            // Touch: a swipe turns the page unless the page is zoomed wider than the view (then it pans).
+            let swipe = crate::input::touch_mode(&ctx) && content.x <= rect.width() + 1.0;
+            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, swipe, |f| self.curl_neighbor(f));
             self.grab = grab;
             match event {
                 crate::curl::GrabEvent::Tap(forward) if settings.text.click_to_turn => self.turn += if forward { 1 } else { -1 },
@@ -1792,7 +1894,7 @@ impl PdfView {
         if peek_amount == 0.0 && !peeking {
             self.peek = None;
         }
-        let held = self.grab.is_some();
+        let held = self.grab.as_ref().is_some_and(|g| g.holds());
 
         if (resp.hovered() || resp.dragged()) && !held {
             let (delta, lines, zoom, now) =
@@ -1829,7 +1931,8 @@ impl PdfView {
         self.process_visual(service);
         let mut tap = None;
         if !held {
-            match self.pointer_input(ui, &resp, rect, settings, 0.25, &mut events) {
+            let swipe = content.x <= rect.width() + 1.0;
+            match self.pointer_input(ui, &resp, rect, settings, 0.25, swipe, &mut events) {
                 Some(Ok(d)) => self.pan -= d,
                 Some(Err(t)) => tap = Some(t),
                 None => {}

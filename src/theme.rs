@@ -87,3 +87,25 @@ pub fn apply(ctx: &egui::Context) {
         }
     });
 }
+
+/// Finger-sized controls (Android's minimum touch target is 48 dp) or the
+/// compact mouse sizes from [`apply`].
+pub fn set_touch(ctx: &egui::Context, touch: bool) {
+    ctx.all_styles_mut(|style| {
+        let s = &mut style.spacing;
+        if touch {
+            s.item_spacing = egui::vec2(10.0, 10.0);
+            s.button_padding = egui::vec2(14.0, 10.0);
+            s.interact_size.y = 44.0;
+            s.icon_width = 20.0;
+            s.icon_width_inner = 10.0;
+        } else {
+            s.item_spacing = egui::vec2(8.0, 8.0);
+            s.button_padding = egui::vec2(10.0, 5.0);
+            s.interact_size.y = 30.0;
+            let d = egui::style::Spacing::default();
+            s.icon_width = d.icon_width;
+            s.icon_width_inner = d.icon_width_inner;
+        }
+    });
+}

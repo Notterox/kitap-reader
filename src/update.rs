@@ -7,6 +7,7 @@
 //! 60-requests-an-hour limit is shared by everyone behind the same address.
 
 use std::sync::mpsc::{Receiver, channel};
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 pub const REPO: &str = "Notterox/kitap-reader";

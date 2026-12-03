@@ -190,6 +190,13 @@ pub struct TextView {
     painted: Vec<Painted>,
     /// A click over text waits briefly, so a double-click can select a word instead.
     pending_tap: Option<(egui::Pos2, f64)>,
+    /// Touch: a flicked scroll still gliding.
+    fling: crate::input::Fling,
+    /// Touch: how far the current drag has gone (egui forgets it when the finger lifts).
+    swipe: Vec2,
+    /// Touch: the word a long press selected, where the finger was, and
+    /// whether it has moved off since (then it extends the selection).
+    touch_word: Option<crate::input::TouchWord<TextPos>>,
     /// False while the window is being moved or resized (see `App::block_pointer`).
     pub input_enabled: bool,
     /// Keyboard selection: (anchor, caret, remembered x for up/down).
@@ -250,6 +257,9 @@ impl TextView {
             selecting: false,
             painted: Vec::new(),
             pending_tap: None,
+            fling: Default::default(),
+            swipe: Vec2::ZERO,
+            touch_word: None,
             input_enabled: true,
             visual: None,
             visual_start: None,
@@ -764,6 +774,7 @@ impl TextView {
             Some(Tap::Toggle) => events.toggle_controls = true,
             None => {}
         }
+        self.pending_dy -= self.fling.step(&ctx).y;
         self.page_step = (self.view_h - st.line * 1.5).max(st.line);
         // Keyboard scrolling eases out over ~150 ms; the wheel is already smooth.
         let mut mv = 0.0;
@@ -1094,14 +1105,15 @@ impl TextView {
         }
     }
 
-    pub fn selection_summary(&self) -> Option<String> {
+    pub fn selection_summary(&self, touch: bool) -> Option<String> {
         if self.in_visual() {
             let words = self.selected_text().map(|t| t.split_whitespace().count()).unwrap_or(0);
             return Some(format!("-- VISUAL --   {words} words · h j k l w b 0 $ move · y copies · Esc ends"));
         }
         let text = self.selected_text()?;
         let words = text.split_whitespace().count();
-        Some(if words == 1 { "1 word selected · Ctrl+C copies".to_string() } else { format!("{words} words selected · Ctrl+C copies") })
+        let hint = if touch { "" } else { " · Ctrl+C copies" };
+        Some(if words == 1 { format!("1 word selected{hint}") } else { format!("{words} words selected{hint}") })
     }
 
     /// Mouse gestures shared by both layouts: drag selects, double-click selects a
@@ -1125,6 +1137,9 @@ impl TextView {
                 Tap::Toggle
             }
         };
+        if crate::input::touch_mode(ui.ctx()) {
+            return self.touch_input(ui, resp, rect, paged, classify, events);
+        }
         let mut tap = None;
         if resp.drag_started_by(Primary) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()).and_then(|o| self.hit(o, false)) {
@@ -1191,6 +1206,12 @@ impl TextView {
             }
         }
         // Right-click menu for the selection.
+        self.selection_menu(resp, events);
+        tap
+    }
+
+    /// The selection's menu: right-click, or a long press on a touch screen.
+    fn selection_menu(&self, resp: &egui::Response, events: &mut ViewEvents) {
         if let Some(text) = self.selected_text() {
             resp.context_menu(|ui| {
                 if ui.button("Copy").clicked() {
@@ -1204,6 +1225,71 @@ impl TextView {
                 }
             });
         }
+    }
+
+    /// Touch: a drag scrolls (and flicks keep it gliding) or, on pages,
+    /// a sideways swipe turns the page; a tap acts at once; a long press
+    /// selects a word and the finger then moves the selection's end.
+    fn touch_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, paged: bool, classify: impl Fn(egui::Pos2) -> Tap, events: &mut ViewEvents) -> Option<Tap> {
+        use egui::PointerButton::Primary;
+        let (pressed, down, latest, origin, velocity) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin(), i.pointer.velocity()));
+        if pressed && resp.hovered() {
+            self.fling.stop();
+            self.anim_dy = 0.0;
+        }
+        crate::input::wake_for_long_press(ui, resp);
+        let mut tap = None;
+        if resp.long_touched() {
+            if let Some(p) = origin.and_then(|o| self.hit(o, true)) {
+                self.select_word(p);
+                self.selecting = true;
+                self.touch_word = self.selection.zip(origin).map(|(s, o)| crate::input::TouchWord::new(s.anchor, s.cursor, o));
+            }
+        }
+        if self.selecting {
+            if let (Some(pos), true) = (latest, down) {
+                let moved = self.touch_word.as_mut().is_some_and(|w| w.moved(pos));
+                if let (true, Some(w), Some(p)) = (moved, self.touch_word, self.hit(pos, false)) {
+                    let (anchor, cursor) = w.extend(p);
+                    self.selection = Some(TextSel { anchor, cursor });
+                }
+                if !paged {
+                    if pos.y < rect.top() + 48.0 {
+                        self.pending_dy -= 14.0;
+                    } else if pos.y > rect.bottom() - 48.0 {
+                        self.pending_dy += 14.0;
+                    }
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.selecting = false;
+            }
+        } else if resp.dragged_by(Primary) && !paged {
+            self.pending_dy -= resp.drag_delta().y;
+        }
+        if let Some(d) = resp.total_drag_delta() {
+            self.swipe = d;
+        }
+        if resp.drag_stopped() && !self.selecting {
+            if paged {
+                let d = std::mem::take(&mut self.swipe);
+                if d.x.abs() > crate::input::SWIPE_MIN && d.x.abs() > 1.2 * d.y.abs() {
+                    tap = Some(if d.x < 0.0 { Tap::Next } else { Tap::Prev });
+                }
+            } else {
+                self.fling.start(vec2(0.0, velocity.y));
+            }
+        }
+        if resp.clicked() && !resp.long_touched() {
+            if self.selection.is_some_and(|s| !s.is_empty()) {
+                self.selection = None;
+            } else if let Some(p) = resp.interact_pointer_pos() {
+                tap = Some(classify(p));
+            }
+        }
+        self.pending_tap = None;
+        self.selection_menu(resp, events);
         tap
     }
 
@@ -1366,8 +1452,9 @@ impl TextView {
         if curl_on {
             let mut grab = self.pg.grab.take();
             // Grabbing waits until quick turns have landed.
-            let (hovered, enabled) = (resp.hovered() && self.pg.flips.is_empty(), self.input_enabled);
-            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, |f| self.neighbor(f, step, st, &ctx));
+            let (hovered, enabled) = (resp.hovered() && self.pg.flips.is_empty(), self.input_enabled && !self.selecting);
+            let swipe = crate::input::touch_mode(&ctx);
+            let event = crate::curl::update_grab(&ctx, &mut grab, &sheets, hovered, enabled, swipe, |f| self.neighbor(f, step, st, &ctx));
             self.pg.grab = grab;
             match event {
                 crate::curl::GrabEvent::Tap(forward) if settings.text.click_to_turn => self.pg.turn += if forward { 1 } else { -1 },
@@ -1403,7 +1490,7 @@ impl TextView {
         }
 
         // Input: wheel and edge clicks turn pages, the centre toggles the controls.
-        let held = self.pg.grab.is_some();
+        let held = self.pg.grab.as_ref().is_some_and(|g| g.holds());
         if resp.hovered() && !held {
             let (lines, zoom, now) = ui.input(|i| (crate::input::wheel_lines(i), i.zoom_delta(), i.time));
             if zoom != 1.0 {

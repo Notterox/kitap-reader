@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Gradle = Join-Path $Root 'android'
 $Pkg = 'io.github.notterox.kitap'
-$Activity = "$Pkg/android.app.NativeActivity"
+$Activity = "$Pkg/.KitapActivity"
 $NdkVersion = '29.0.14206865'
 
 $env:ANDROID_HOME = 'C:\Home\Soft\Scoop\apps\android-cli\current\Sdk'

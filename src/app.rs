@@ -27,6 +27,8 @@ use crate::config::APP_NAME;
 const TITLE_BAR_H: f32 = 40.0;
 /// Height of the status line.
 const STATUS_H: f32 = 28.0;
+/// The status line with touch: room for 44 pt buttons.
+const STATUS_TOUCH_H: f32 = 48.0;
 /// How long the update notice stays (longer while the mouse is on it).
 const UPDATE_NOTICE_SECS: f64 = 15.0;
 /// The top controls show while the mouse is this close to the top edge…
@@ -110,6 +112,8 @@ pub struct App {
     saved_window: Option<WindowState>,
     fullscreen: bool,
     undo_remove: Option<PathBuf>,
+    /// Whether the style has the touch sizes (`None` before the first frame).
+    touch_style: Option<bool>,
     scrubbing: Option<f32>,
     toolbar_w: f32,
     /// Loaded cover textures (None = no thumbnail yet; retried after a while).
@@ -131,6 +135,9 @@ pub struct App {
     /// Android: books found in the app's Books folder, while the list is open.
     #[cfg(target_os = "android")]
     book_choices: Option<Vec<PathBuf>>,
+    /// Whether we asked Android for the on-screen keyboard.
+    #[cfg(target_os = "android")]
+    soft_keyboard: bool,
     /// Which app opens each file type (Windows), read when settings show it.
     #[cfg(windows)]
     file_types: Option<Vec<crate::assoc::Status>>,
@@ -200,6 +207,7 @@ impl App {
             saved_window: WindowState::load(),
             fullscreen: false,
             undo_remove: None,
+            touch_style: None,
             scrubbing: None,
             toolbar_w: 420.0,
             cover_cache: HashMap::new(),
@@ -214,6 +222,8 @@ impl App {
             update_phase: 0,
             #[cfg(target_os = "android")]
             book_choices: None,
+            #[cfg(target_os = "android")]
+            soft_keyboard: false,
             #[cfg(windows)]
             file_types: None,
         };
@@ -222,8 +232,13 @@ impl App {
         if fake_update || (app.settings.app.check_updates && app.debug.script.is_none()) {
             app.update_check = Some(crate::update::check(ctx.clone()));
         }
+        #[cfg(target_os = "android")]
+        crate::android::set_context(ctx);
         // Started by double-clicking a file (file association) or from a shell;
-        // otherwise the app always starts on the library.
+        // otherwise the app starts on the library. On Android it returns to the
+        // book that was open: the system ends apps in the background unasked.
+        #[cfg(target_os = "android")]
+        let initial = initial.or_else(|| app.library.reading.clone().filter(|p| p.exists()));
         if let Some(path) = initial {
             app.open(ctx, &path, true);
         }
@@ -349,11 +364,15 @@ impl App {
         }
     }
 
-    /// Android, for now: a list of the books in the app's Books folder
-    /// (Android/data/<package>/files/Books). TODO: the system file picker
-    /// (ACTION_OPEN_DOCUMENT) and "Open with" intents.
+    /// Android: the system's document picker (KitapActivity copies the book
+    /// into the app's Books folder, Android/data/<package>/files/Books).
     #[cfg(target_os = "android")]
     fn open_dialog(&mut self, ctx: &egui::Context) {
+        // The system's document picker; the book comes back through `android::take_opened`.
+        if crate::android::pick_book() {
+            return;
+        }
+        // Without it: the books already in the app's Books folder.
         let dir = std::env::var_os("KITAP_BOOKS_DIR").map(PathBuf::from);
         let mut files: Vec<PathBuf> = dir
             .as_deref()
@@ -544,7 +563,8 @@ impl App {
         self.library.save();
         self.undo_remove = Some(path.to_path_buf());
         let title = self.library.get(path).map(|r| r.title.clone()).unwrap_or_default();
-        self.info(ctx, format!("Removed “{title}” from the library · u to undo"));
+        let undo = if crate::input::touch_mode(ctx) { "" } else { " · u to undo" };
+        self.info(ctx, format!("Removed “{title}” from the library{undo}"));
     }
 
     fn dispatch_reader(&mut self, ctx: &egui::Context, action: Action, n: usize) {
@@ -942,6 +962,13 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Android's Back key (and a mouse's back button) works everywhere, even while typing.
+        let back = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, Key::BrowserBack) || i.pointer.button_pressed(egui::PointerButton::Extra1)
+        });
+        if back {
+            return self.go_back(ctx);
+        }
         if ctx.egui_wants_keyboard_input() || self.cmd.is_some() {
             return;
         }
@@ -983,6 +1010,49 @@ impl App {
         }
     }
 
+    /// Back: closes the innermost thing open (a menu, the command line, a
+    /// dialog, the contents), then clears a selection or search, then leaves
+    /// the book. In the library it clears the filter, and on Android then
+    /// sends the app to the background, as Back does on an app's first screen.
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if egui::Popup::is_any_open(ctx) {
+            return egui::Popup::close_all(ctx);
+        }
+        if self.cmd.take().is_some() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.book_choices.take().is_some() {
+            return;
+        }
+        if self.help_open || self.settings_open || self.advanced_open {
+            (self.help_open, self.settings_open, self.advanced_open) = (false, false, false);
+            return;
+        }
+        match self.screen {
+            Screen::Reader if self.doc.is_some() => {
+                if std::mem::take(&mut self.contents_open) {
+                    return;
+                }
+                let busy = match self.doc.as_ref().map(|d| &d.view) {
+                    Some(DocView::Pdf(v)) => v.in_visual() || v.selection.is_some() || v.search.is_some(),
+                    Some(DocView::Text(v)) => v.in_visual() || v.selection.is_some() || v.search.is_some(),
+                    None => false,
+                };
+                let action = if busy { Action::Escape } else { Action::Library };
+                self.dispatch(ctx, action, 1);
+            }
+            _ => {
+                if self.shelf_filter.take().is_some() {
+                    self.shelf_filter_focus = false;
+                    return;
+                }
+                #[cfg(target_os = "android")]
+                crate::android::move_to_background();
+            }
+        }
+    }
+
     fn shelf_paths(&self) -> Vec<PathBuf> {
         let filter = self.shelf_filter.as_deref().unwrap_or("").to_lowercase();
         self.library
@@ -1004,8 +1074,11 @@ impl App {
         let paths = self.shelf_paths();
         self.shelf_sel = self.shelf_sel.min(paths.len().saturating_sub(1));
         let total = self.library.shelf().len();
+        // Phones get tighter margins and a smaller "reading now" book.
+        let narrow = ui.available_width() < 560.0;
+        let side: i8 = if narrow { 20 } else { 40 };
 
-        Frame::NONE.inner_margin(Margin { left: 40, right: 32, top: 18, bottom: 0 }).show(ui, |ui| {
+        Frame::NONE.inner_margin(Margin { left: side, right: side - 8, top: 18, bottom: 0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Library").size(20.0).family(fonts::ui_strong()).color(theme::TEXT));
                 ui.add_space(6.0);
@@ -1036,7 +1109,7 @@ impl App {
                 let r = ui.add(
                     TextEdit::singleline(filter)
                         .hint_text("Filter by title or author")
-                        .desired_width(320.0)
+                        .desired_width(320.0f32.min(ui.available_width()))
                         .margin(vec2(10.0, 6.0)),
                 );
                 if self.shelf_filter_focus {
@@ -1064,8 +1137,10 @@ impl App {
                 if pill_button(ui, "Open a book…", true).clicked() {
                     self.open_dialog(&ctx);
                 }
-                ui.add_space(8.0);
-                ui.label(RichText::new("o open · F1 keys").color(theme::TEXT3).small());
+                if !crate::input::touch_mode(&ctx) {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("o open · F1 keys").color(theme::TEXT3).small());
+                }
             });
             return;
         }
@@ -1094,19 +1169,21 @@ impl App {
         let mut open: Option<PathBuf> = None;
         let mut remove: Option<PathBuf> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin { left: 40, right: 40, top: 24, bottom: 32 }).show(ui, |ui| {
+            Frame::NONE.inner_margin(Margin { left: side, right: side, top: 24, bottom: 32 }).show(ui, |ui| {
                 // Reading now: the most recent book.
                 if let Some(first) = records.first().filter(|_| self.shelf_filter.is_none()) {
                     ui.horizontal(|ui| {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 225.0), Sense::click());
+                        let cover = if narrow { vec2(112.0, 168.0) } else { vec2(150.0, 225.0) };
+                        let (rect, resp) = ui.allocate_exact_size(cover, Sense::click());
                         paint_cover(ui, rect, first, covers.get(&first.path), self.shelf_sel == 0, resp.hovered());
                         if resp.clicked() {
                             open = Some(first.path.clone());
                         }
-                        ui.add_space(28.0);
+                        ui.add_space(if narrow { 18.0 } else { 28.0 });
                         ui.vertical(|ui| {
-                            ui.add_space(90.0);
-                            ui.label(RichText::new(&first.title).size(28.0).family(fonts::family(true, false)).color(theme::TEXT));
+                            ui.add_space(if narrow { 20.0 } else { 90.0 });
+                            let title = RichText::new(&first.title).size(if narrow { 21.0 } else { 28.0 });
+                            ui.add(egui::Label::new(title.family(fonts::family(true, false)).color(theme::TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
                             let mut meta = first.author.clone().unwrap_or_default();
                             let opened = format!("opened {}", library::relative_time(first.last_opened));
                             for part in [first.location.as_str(), &format!("{:.0}%", first.progress * 100.0), &opened] {
@@ -1118,7 +1195,7 @@ impl App {
                                 }
                             }
                             ui.label(RichText::new(meta).color(theme::TEXT2));
-                            let (r, _) = ui.allocate_exact_size(vec2(280.0, 6.0), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(vec2(280.0f32.min(ui.available_width()), 6.0), Sense::hover());
                             hairline_progress(ui, r, first.progress, theme::TEXT);
                             ui.add_space(14.0);
                             let label = if first.progress > 0.0 { "Continue reading" } else { "Start reading" };
@@ -1196,6 +1273,9 @@ impl App {
             _ => String::new(),
         };
         ui.spacing_mut().item_spacing.x = 2.0;
+        // Phones: no title, and the zoom / text size (pinch, or the settings) stay out.
+        let narrow = ctx.content_rect().width() < 640.0;
+        let show_title = show_title && !narrow;
         if icons::button(ui, Icon::Back, "Library (b)", false).clicked() {
             self.dispatch(ctx, Action::Library, 1);
         }
@@ -1217,8 +1297,8 @@ impl App {
                 ui.label(job);
             });
         }
-        ui.add_space(10.0);
-        if is_pdf {
+        ui.add_space(if narrow { 2.0 } else { 10.0 });
+        if !narrow && is_pdf {
             if icons::button(ui, Icon::Minus, "Zoom out (-)", false).clicked() {
                 self.dispatch(ctx, Action::ZoomOut, 1);
             }
@@ -1238,7 +1318,7 @@ impl App {
             if icons::button(ui, Icon::FitPage, "Fit page (a)", fit_p).clicked() {
                 self.dispatch(ctx, Action::FitPage, 1);
             }
-        } else {
+        } else if !narrow {
             if small_text_button(ui, "A", 13.0, "Smaller text (-)").clicked() {
                 self.dispatch(ctx, Action::ZoomOut, 1);
             }
@@ -1552,8 +1632,8 @@ impl App {
         }
 
         let selection = match self.doc.as_ref().map(|d| &d.view) {
-            Some(DocView::Pdf(v)) if self.screen == Screen::Reader => v.selection_summary(),
-            Some(DocView::Text(v)) if self.screen == Screen::Reader => v.selection_summary(),
+            Some(DocView::Pdf(v)) if self.screen == Screen::Reader => v.selection_summary(crate::input::touch_mode(&ctx)),
+            Some(DocView::Text(v)) if self.screen == Screen::Reader => v.selection_summary(crate::input::touch_mode(&ctx)),
             _ => None,
         };
         let msg = self.message.as_ref().filter(|m| m.until > now).map(|m| (m.text.clone(), m.error)).or(selection.map(|s| (s, false)));
@@ -1618,6 +1698,21 @@ impl App {
                 job.wrap.max_rows = 1;
                 ui.label(job);
             });
+            // Touch has no n / N: buttons step through the matches.
+            let searching = match self.doc.as_ref().map(|d| &d.view) {
+                Some(DocView::Pdf(v)) => v.search_status().is_some(),
+                Some(DocView::Text(v)) => v.search_status().is_some(),
+                None => false,
+            };
+            if searching && self.screen == Screen::Reader && crate::input::touch_mode(&ctx) {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if icons::button(ui, Icon::Up, "Previous match", false).clicked() {
+                    self.dispatch(&ctx, Action::SearchPrev, 1);
+                }
+                if icons::button(ui, Icon::Down, "Next match", false).clicked() {
+                    self.dispatch(&ctx, Action::SearchNext, 1);
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(14.0);
                 ui.label(RichText::new(right).size(12.0).color(if overlay { theme::TEXT } else { theme::TEXT2 }));
@@ -1629,7 +1724,8 @@ impl App {
                     ui.add_space(16.0);
                     let w = ui.available_width() - 16.0;
                     if w > 60.0 {
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click_and_drag());
+                        let touch = crate::input::touch_mode(ui.ctx());
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, if touch { 40.0 } else { 20.0 }), Sense::click_and_drag());
                         let progress = self.scrubbing.unwrap_or_else(|| self.progress());
                         let mut painter = ui.painter().clone();
                         painter.set_opacity(controls);
@@ -1637,7 +1733,8 @@ impl App {
                         painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(2.0, if overlay { Color32::from_white_alpha(70) } else { theme::TRACK }));
                         let x = r.left() + r.width() * progress;
                         painter.line_segment([pos2(r.left(), y), pos2(x, y)], Stroke::new(2.0, theme::TEXT));
-                        painter.circle_filled(pos2(x, y), if resp.hovered() || resp.dragged() { 7.0 } else { 6.0 }, theme::TEXT);
+                        let knob = if resp.hovered() || resp.dragged() { 7.0 } else { 6.0 } + if touch { 3.0 } else { 0.0 };
+                        painter.circle_filled(pos2(x, y), knob, theme::TEXT);
                         if let Some(p) = resp.interact_pointer_pos() {
                             let f = ((p.x - r.left()) / r.width()).clamp(0.0, 1.0);
                             if resp.dragged() || resp.drag_started() {
@@ -1676,7 +1773,7 @@ impl App {
             .anchor(Align2::RIGHT_TOP, vec2(-12.0, top))
             .show(ctx, |ui| {
                 overlay_frame(14).fill(theme::SURFACE).inner_margin(Margin::symmetric(20, 18)).show(ui, |ui| {
-                    ui.set_width(360.0);
+                    ui.set_width(360.0f32.min(screen.width() - 24.0 - 40.0));
                     ui.set_height(height - 36.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Reading settings").size(17.0).family(fonts::ui_strong()));
@@ -1710,7 +1807,8 @@ impl App {
                 s.dark_page = true;
             }
         });
-        ui.label(RichText::new("Ctrl+R switches · the window stays dark").small().color(theme::TEXT3));
+        let note = if crate::input::touch_mode(ui.ctx()) { "The app around the page stays dark" } else { "Ctrl+R switches · the window stays dark" };
+        ui.label(RichText::new(note).small().color(theme::TEXT3));
         ui.add_space(18.0);
 
         section_label(ui, "Text");
@@ -1747,7 +1845,8 @@ impl App {
         segmented(ui, "width", &mut t.width_chars, &[("Narrow", 55.0), ("Medium", 66.0), ("Wide", 80.0)]);
         ui.add_space(4.0);
         ui.checkbox(&mut t.justify, "Justify text");
-        ui.checkbox(&mut t.click_to_turn, "Click page edges to turn pages");
+        let edges = if crate::input::touch_mode(ui.ctx()) { "Tap page edges to turn pages" } else { "Click page edges to turn pages" };
+        ui.checkbox(&mut t.click_to_turn, edges);
         ui.add_space(18.0);
 
         section_label(ui, "Layout");
@@ -1815,11 +1914,20 @@ impl App {
         }
         if self.advanced_open {
             ui.add_space(8.0);
+            let touch = crate::input::touch_mode(&ctx);
             let a = &mut self.settings.app;
-            ui.checkbox(&mut a.add_opened_files, "Add books opened from Explorer to the library");
-            ui.label(RichText::new("Your place in every book is remembered either way.").small().color(theme::TEXT3));
-            ui.checkbox(&mut a.status_always, "Always show the status line while reading (Ctrl+N)");
-            ui.checkbox(&mut a.smooth_scroll, "Smooth scrolling for keys");
+            // Android has no Explorer, mouse wheel, title bar or self-update.
+            let desktop = cfg!(not(target_os = "android"));
+            if desktop {
+                ui.checkbox(&mut a.add_opened_files, "Add books opened from Explorer to the library");
+                ui.label(RichText::new("Your place in every book is remembered either way.").small().color(theme::TEXT3));
+            }
+            let status = if touch { "Always show the status line while reading" } else { "Always show the status line while reading (Ctrl+N)" };
+            ui.checkbox(&mut a.status_always, status);
+            if !touch {
+                ui.checkbox(&mut a.smooth_scroll, "Smooth scrolling for keys");
+            }
+            if desktop {
             ui.horizontal(|ui| {
                 ui.label("Mouse wheel scroll speed");
                 egui::ComboBox::from_id_salt("wheel-speed").selected_text(format!("{}×", a.wheel_speed)).show_ui(ui, |ui| {
@@ -1831,6 +1939,7 @@ impl App {
             });
             ui.checkbox(&mut a.custom_title_bar, "Dark custom title bar");
             ui.checkbox(&mut a.check_updates, "Check for updates when the app starts");
+            }
             ui.horizontal(|ui| {
                 ui.label("Interface size");
                 egui::ComboBox::from_id_salt("ui-scale").selected_text(format!("{:.0}%", a.ui_scale * 100.0)).show_ui(ui, |ui| {
@@ -1844,7 +1953,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.settings.text.words_per_minute).range(80.0..=1000.0).suffix(" wpm"));
             });
             ui.add_space(8.0);
-            if ui.button("Keyboard shortcuts (F1)").clicked() {
+            if !touch && ui.button("Keyboard shortcuts (F1)").clicked() {
                 self.help_open = true;
             }
             #[cfg(windows)]
@@ -2086,15 +2195,35 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(900));
             }
         }
+        let reading = self.doc.as_ref().filter(|_| self.screen == Screen::Reader).map(|d| d.path.clone());
+        self.library.set_reading(reading.as_deref());
         if let Some(w) = WindowState::capture(ctx, self.window) {
             self.window = Some(w);
         }
-        if now - self.last_save > 3.0 {
+        // Save at most every 3 s, and at once when the window loses focus
+        // (on Android that is the app going to the background, where the
+        // system may end it without `on_exit`). Something left to save
+        // schedules one more frame, so it isn't lost if no input comes.
+        let lost_focus = ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if lost_focus || now - self.last_save > 3.0 {
             self.last_save = now;
             self.save_position();
             self.library.save();
             self.save_window();
+        } else if self.unsaved() {
+            ctx.request_repaint_after(Duration::from_secs_f64(3.05 - (now - self.last_save)));
         }
+    }
+
+    fn unsaved(&self) -> bool {
+        let position_moved = self.doc.as_ref().is_some_and(|doc| {
+            let pos = match &doc.view {
+                DocView::Pdf(v) => v.position(),
+                DocView::Text(v) => v.position(),
+            };
+            pos != doc.saved
+        });
+        position_moved || self.library.is_dirty() || self.window != self.saved_window
     }
 
     fn save_window(&mut self) {
@@ -2181,7 +2310,53 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // On Android the status bar and the gesture bar sit over the window's
+        // edges; egui's root ui spans the whole window, so lay the app out in
+        // the part they leave free and fill the rest with the app's background.
+        #[cfg(target_os = "android")]
+        {
+            let content = ui.ctx().content_rect();
+            if content != ui.max_rect() {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| self.app_ui(ui));
+                return;
+            }
+        }
+        self.app_ui(ui);
+    }
+
+    /// Android: keep the UI inside the system bars (egui's content rect
+    /// leaves out the safe-area insets).
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(insets) = crate::android::safe_area(ctx.pixels_per_point()) {
+            raw_input.safe_area_insets = Some(insets);
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = theme::BG;
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn on_exit(&mut self) {
+        self.save_window();
+        self.save_position();
+        self.library.save();
+        if self.settings != self.saved_settings {
+            self.settings.save();
+        }
+    }
+}
+
+impl App {
+    fn app_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let touch = crate::input::update_touch_mode(&ctx);
+        if self.touch_style != Some(touch) {
+            theme::set_touch(&ctx, touch);
+            self.touch_style = Some(touch);
+        }
         self.fonts.install(&ctx, &self.settings.text.font);
         self.run_debug_hook(&ctx);
         let now = Self::now(&ctx);
@@ -2218,6 +2393,12 @@ impl eframe::App for App {
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(p) = dropped.into_iter().next() {
+            self.open(&ctx, &p, false);
+        }
+
+        // Books picked in the system's picker or opened from another app.
+        #[cfg(target_os = "android")]
+        for p in crate::android::take_opened() {
             self.open(&ctx, &p, false);
         }
 
@@ -2279,7 +2460,8 @@ impl eframe::App for App {
         let message_active = self.message.as_ref().is_some_and(|m| m.until > now);
         let want_status = self.settings.app.status_always || want_bottom || self.cmd.is_some() || message_active || has_selection;
         let status_shown = ctx.animate_bool_with_time(Id::unique("status-shown"), want_status, 0.18);
-        let show_status = self.screen == Screen::Library;
+        // The library's status line is keyboard hints, so touch shows it only for messages.
+        let show_status = self.screen == Screen::Library && (!touch || self.cmd.is_some() || message_active);
         // In the library the status bar is a solid strip; while reading it floats over the page.
         if show_status && !reading {
             egui::Panel::bottom("status")
@@ -2352,7 +2534,8 @@ impl eframe::App for App {
         if status_shown > 0.01 && reading {
             // Status line over the page on a dark fade (mirrors the top).
             let screen = ctx.content_rect();
-            let h = STATUS_H + 28.0;
+            let status_h = if crate::input::touch_mode(&ctx) { STATUS_TOUCH_H } else { STATUS_H };
+            let h = status_h + 28.0;
             let area = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), screen.right_bottom());
             egui::Area::new(Id::unique("status-overlay"))
                 .order(Order::Foreground)
@@ -2361,7 +2544,7 @@ impl eframe::App for App {
                 .show(&ctx, |ui| {
                     ui.allocate_rect(area, Sense::hover());
                     ui.set_opacity(status_shown);
-                    let band = Rect::from_min_max(pos2(area.left(), area.bottom() - STATUS_H), area.max);
+                    let band = Rect::from_min_max(pos2(area.left(), area.bottom() - status_h), area.max);
                     vertical_fade(ui.painter(), area, Color32::TRANSPARENT, FADE_DARK);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(band).layout(Layout::left_to_right(Align::Center)), |ui| {
                         self.status_bar(ui, bottom_ctl, true);
@@ -2409,21 +2592,16 @@ impl eframe::App for App {
         if self.settings.app.custom_title_bar {
             self.resize_edges(&ctx);
         }
-        self.persist(&ctx);
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let c = theme::BG;
-        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
-    }
-
-    fn on_exit(&mut self) {
-        self.save_window();
-        self.save_position();
-        self.library.save();
-        if self.settings != self.saved_settings {
-            self.settings.save();
+        // Android shows the on-screen keyboard only when asked: while a text field has focus.
+        #[cfg(target_os = "android")]
+        {
+            let typing = ctx.egui_wants_keyboard_input();
+            if typing != self.soft_keyboard {
+                crate::android::soft_keyboard(typing);
+                self.soft_keyboard = typing;
+            }
         }
+        self.persist(&ctx);
     }
 }
 
@@ -2454,7 +2632,8 @@ fn pill_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
     } else {
         (theme::RAISED, theme::ACTIVE, theme::TEXT)
     };
-    filled_pill(ui, text, fonts::ui_strong(), 38.0, [fill, hover], color, theme::BG)
+    let height = if crate::input::touch_mode(ui.ctx()) { 46.0 } else { 38.0 };
+    filled_pill(ui, text, fonts::ui_strong(), height, [fill, hover], color, theme::BG)
 }
 
 /// A clickable pill painted with [`paint::rounded_rect`] (smooth edges for
@@ -2480,7 +2659,8 @@ fn filled_pill(ui: &mut egui::Ui, text: &str, family: egui::FontFamily, height: 
 }
 
 fn small_text_button(ui: &mut egui::Ui, text: &str, size: f32, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).size(size).family(fonts::family(false, false))).frame(false).min_size(vec2(30.0, 34.0)))
+    let min = if crate::input::touch_mode(ui.ctx()) { vec2(40.0, 44.0) } else { vec2(30.0, 34.0) };
+    ui.add(egui::Button::new(RichText::new(text).size(size).family(fonts::family(false, false))).frame(false).min_size(min))
         .on_hover_text(tip)
 }
 

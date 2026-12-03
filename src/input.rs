@@ -1,4 +1,4 @@
-//! Small helpers that turn raw mouse-wheel input into reader actions.
+//! Small helpers that turn raw mouse-wheel and touch input into reader actions.
 
 /// Turns wheel movement into page turns.
 ///
@@ -125,5 +125,138 @@ mod tests {
         // One notch spread over several frames (total ×1.28).
         let steps: f32 = [1.06f32, 1.06, 1.06, 1.06, 1.04].iter().map(|f| z.feed(*f)).sum();
         assert_eq!(steps, 1.0);
+    }
+}
+
+/// Whether the reader is being used by touch: set by a touch, cleared by
+/// the mouse moving. With touch, a drag scrolls or turns the page (instead
+/// of selecting), a long press selects, and a tap acts at once.
+/// Call once per frame, before the views.
+pub fn update_touch_mode(ctx: &egui::Context) -> bool {
+    let (touched, mouse_moved) = ctx.input(|i| {
+        let touched = i
+            .raw
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Touch { .. }));
+        let moved = i
+            .raw
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        (touched, moved)
+    });
+    let mut on = touch_mode(ctx);
+    if touched {
+        on = true;
+    } else if mouse_moved {
+        on = false;
+    }
+    ctx.data_mut(|d| d.insert_temp(touch_id(), on));
+    on
+}
+
+/// See [`update_touch_mode`]. Android starts in touch mode.
+pub fn touch_mode(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(touch_id()))
+        .unwrap_or(cfg!(target_os = "android"))
+}
+
+fn touch_id() -> egui::Id {
+    egui::Id::unique("kitap-touch-mode")
+}
+
+/// A swipe is a drag mostly sideways and at least this long (points).
+pub const SWIPE_MIN: f32 = 40.0;
+
+/// Kinetic scrolling: a flicked finger keeps the content moving, slowing down.
+#[derive(Default)]
+pub struct Fling {
+    v: egui::Vec2,
+}
+
+impl Fling {
+    /// Starts gliding at `velocity` (points per second, in the direction the
+    /// content moves).
+    pub fn start(&mut self, velocity: egui::Vec2) {
+        self.v = if velocity.length() > 150.0 {
+            velocity
+        } else {
+            egui::Vec2::ZERO
+        };
+    }
+
+    pub fn stop(&mut self) {
+        self.v = egui::Vec2::ZERO;
+    }
+
+    /// How far the content moves this frame; asks for the next frame while moving.
+    pub fn step(&mut self, ctx: &egui::Context) -> egui::Vec2 {
+        if self.v == egui::Vec2::ZERO {
+            return egui::Vec2::ZERO;
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let d = self.v * dt;
+        self.v *= (-dt * 3.0).exp();
+        if self.v.length() < 30.0 {
+            self.v = egui::Vec2::ZERO;
+        } else {
+            ctx.request_repaint();
+        }
+        d
+    }
+}
+
+/// egui recognises a long press on the first frame after the finger has
+/// been held still long enough, but a still finger brings no frames: ask
+/// for that one.
+pub fn wake_for_long_press(ui: &egui::Ui, resp: &egui::Response) {
+    if !resp.is_pointer_button_down_on() || resp.dragged() {
+        return;
+    }
+    let (start, now) = ui.input(|i| (i.pointer.press_start_time(), i.time));
+    let hold = ui.ctx().options(|o| o.input_options.max_click_duration);
+    if let Some(start) = start {
+        let left = start + hold + 0.02 - now;
+        if left > 0.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+}
+
+/// The word a long press selected. Once the finger moves off it, the
+/// selection runs from the word to the finger, the word always included.
+#[derive(Clone, Copy)]
+pub struct TouchWord<P> {
+    start: P,
+    end: P,
+    at: egui::Pos2,
+    moved: bool,
+}
+
+impl<P: Copy + Ord> TouchWord<P> {
+    pub fn new(a: P, b: P, at: egui::Pos2) -> Self {
+        Self {
+            start: a.min(b),
+            end: a.max(b),
+            at,
+            moved: false,
+        }
+    }
+
+    /// Whether the finger has left the spot where it pressed (it then stays "moved").
+    pub fn moved(&mut self, pos: egui::Pos2) -> bool {
+        self.moved |= (pos - self.at).length() > 10.0;
+        self.moved
+    }
+
+    /// The selection (anchor, cursor) with the finger at `p`.
+    pub fn extend(&self, p: P) -> (P, P) {
+        if p < self.start {
+            (self.end, p)
+        } else {
+            (self.start, p.max(self.end))
+        }
     }
 }

@@ -19,6 +19,9 @@ pub enum Icon {
     Pages,
     /// Long sheet with an arrow: scroll layout.
     Scroll,
+    /// Chevrons: previous / next search match.
+    Up,
+    Down,
 }
 
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -34,6 +37,8 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(19.0, 12.0), (5.0, 12.0)]);
             line(&[(11.0, 18.0), (5.0, 12.0), (11.0, 6.0)]);
         }
+        Icon::Up => line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
+        Icon::Down => line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
         Icon::Contents => {
             for y in [6.0, 12.0, 18.0] {
                 line(&[(9.0, y), (20.0, y)]);
@@ -96,8 +101,13 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
 
 /// A round, quiet icon button. Returns the click response.
 pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
-    let size = egui::vec2(34.0, 34.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    // 44 pt for fingers, 34 for the mouse; the glyph stays 18 pt.
+    let side = if crate::input::touch_mode(ui.ctx()) {
+        44.0
+    } else {
+        34.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
     let resp = resp.on_hover_text(tooltip);
     let bg = if active {
         crate::theme::ACTIVE
@@ -106,8 +116,8 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egu
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 17.0, bg);
+    ui.painter().rect_filled(rect, side / 2.0, bg);
     let color = if active || resp.hovered() { Color32::WHITE } else { crate::theme::TEXT2 };
-    paint(ui.painter(), rect.shrink(8.0), icon, color);
+    paint(ui.painter(), rect.shrink((side - 18.0) / 2.0), icon, color);
     resp
 }

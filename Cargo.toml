@@ -38,6 +38,7 @@ ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["android-native-activity"] }
 android_logger = "0.15"
+jni = "0.22"
 winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
 
 [target."cfg(windows)".dependencies]

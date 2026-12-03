@@ -11,8 +11,7 @@ android {
         applicationId = 'io.github.notterox.kitap'
         // wgpu needs Vulkan 1.1 or GLES 3 devices; Android 8+.
         minSdk = 26
-        // 35, not 36: 35 still lets the theme opt out of drawing under the
-        // status and navigation bars, until the app handles the insets itself.
+        // The app draws edge to edge and keeps its UI clear of the system bars itself.
         targetSdk = 35
         versionCode = 1
         versionName = '0.1.3'
@@ -24,7 +23,8 @@ android {
         }
     }
 
-    // The app has no Java or Kotlin code: NativeActivity loads libkitap_reader.so.
+    // The app is libkitap_reader.so, run by NativeActivity; KitapActivity adds
+    // the document picker and "Open with".
     packaging {
         jniLibs {
             useLegacyPackaging = false

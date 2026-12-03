@@ -2491,6 +2491,7 @@ dependencies = [
  "fontdb",
  "hayro",
  "image",
+ "jni",
  "log",
  "mobi",
  "rfd",

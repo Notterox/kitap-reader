@@ -57,6 +57,9 @@ impl Default for BookRecord {
 #[serde(default)]
 pub struct Library {
     pub books: Vec<BookRecord>,
+    /// The book on screen when the app last ran (none if it was on the
+    /// library). Android reopens it: the system ends apps in the background.
+    pub reading: Option<PathBuf>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -88,6 +91,18 @@ impl Library {
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default()
+    }
+
+    pub fn set_reading(&mut self, book: Option<&Path>) {
+        if self.reading.as_deref() != book {
+            self.reading = book.map(Path::to_path_buf);
+            self.dirty = true;
+        }
+    }
+
+    /// Whether there are changes not yet written to disk.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     pub fn save(&mut self) {

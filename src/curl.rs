@@ -580,6 +580,8 @@ pub fn peek_point(sheets: &[Rect], forward: bool, top: bool, amount: f32) -> Pos
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
+    /// Touch: pressed anywhere on the page; a sideways swipe will turn it.
+    Swipe,
     Pressed,
     Dragging,
     Settling { from: Pos2, to: Pos2, t0: f64, dur: f64, complete: bool },
@@ -601,7 +603,13 @@ pub struct Grab<T> {
 impl<T> Grab<T> {
     /// True once the leaf is visibly moving (dragged or settling).
     pub fn active(&self) -> bool {
-        !matches!(self.phase, Phase::Pressed) && self.target.is_some()
+        !matches!(self.phase, Phase::Pressed | Phase::Swipe) && self.target.is_some()
+    }
+
+    /// Whether the page has the pointer to itself. A touch that may still
+    /// become a swipe doesn't, so it can also be a tap or a long press.
+    pub fn holds(&self) -> bool {
+        !matches!(self.phase, Phase::Swipe)
     }
 }
 
@@ -614,28 +622,80 @@ pub enum GrabEvent<T> {
 }
 
 /// Drives the grab from this frame's pointer input. `hovered` and `enabled`
-/// gate new presses; `neighbor(forward)` finds the spread to turn to.
+/// gate new presses; `neighbor(forward)` finds the spread to turn to. With
+/// `swipe` (touch), a press anywhere on the page can turn it: dragged
+/// sideways, the leaf follows the finger.
 pub fn update_grab<T: Copy>(
     ctx: &Context,
     grab: &mut Option<Grab<T>>,
     sheets: &[Rect],
     hovered: bool,
     enabled: bool,
+    swipe: bool,
     neighbor: impl FnOnce(bool) -> Option<T>,
 ) -> GrabEvent<T> {
     let (pressed, down, pos, vel, now) =
         ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.pointer.velocity(), i.time));
     let Some(g) = grab else {
         if pressed && hovered && enabled {
-            if let Some((forward, top)) = pos.and_then(|p| grab_zone(sheets, p)) {
+            if swipe {
+                if let Some(p) = pos.filter(|p| sheets.iter().any(|s| s.contains(*p))) {
+                    *grab = Some(Grab {
+                        forward: true,
+                        top: false,
+                        target: None,
+                        pointer0: p,
+                        p0: p,
+                        p,
+                        phase: Phase::Swipe,
+                    });
+                }
+            } else if let Some((forward, top)) = pos.and_then(|p| grab_zone(sheets, p)) {
                 let p0 = start_point(sheets, forward, top);
                 *grab = Some(Grab { forward, top, target: neighbor(forward), pointer0: pos.unwrap_or(p0), p0, p: p0, phase: Phase::Pressed });
             }
         }
         return GrabEvent::None;
     };
+    if !enabled && matches!(g.phase, Phase::Swipe) {
+        *grab = None;
+        return GrabEvent::None;
+    }
+    if matches!(g.phase, Phase::Swipe) {
+        // Undecided touches cost no frames: they wait for the pointer to move.
+        let d = pos.map_or(Vec2::ZERO, |p| p - g.pointer0);
+        if !down {
+            *grab = None;
+        } else if d.length() > 12.0 {
+            if d.x.abs() > 1.2 * d.y.abs() {
+                // The leaf's corner on the finger's side starts following it.
+                let (forward, top) = (
+                    d.x < 0.0,
+                    g.pointer0.y < sheets.last().map_or(0.0, |r| r.center().y),
+                );
+                let target = neighbor(forward);
+                if target.is_some() {
+                    let p0 = start_point(sheets, forward, top);
+                    *g = Grab {
+                        forward,
+                        top,
+                        target,
+                        pointer0: g.pointer0,
+                        p0,
+                        p: clamp_corner(sheets, p0 + d, top),
+                        phase: Phase::Dragging,
+                    };
+                    ctx.request_repaint();
+                    return GrabEvent::None;
+                }
+            }
+            *grab = None;
+        }
+        return GrabEvent::None;
+    }
     ctx.request_repaint();
     match g.phase {
+        Phase::Swipe => {}
         Phase::Pressed => {
             if !down {
                 let forward = g.forward;
@@ -734,6 +794,10 @@ mod tests {
 
     /// Runs one egui frame with `events` and drives the grab.
     fn frame(ctx: &Context, grab: &mut Option<Grab<u32>>, t: f64, events: Vec<egui::Event>) -> Option<u32> {
+        frame_with(ctx, grab, t, events, false)
+    }
+
+    fn frame_with(ctx: &Context, grab: &mut Option<Grab<u32>>, t: f64, events: Vec<egui::Event>, swipe: bool) -> Option<u32> {
         let sheets = [Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0)), Rect::from_min_size(pos2(400.0, 0.0), vec2(400.0, 600.0))];
         let raw = egui::RawInput {
             time: Some(t),
@@ -743,7 +807,7 @@ mod tests {
         };
         let mut done = None;
         let mut output = ctx.run_ui(raw, |ui| {
-            if let GrabEvent::Done(t) = update_grab(ui.ctx(), grab, &sheets, true, true, |_| Some(7)) {
+            if let GrabEvent::Done(t) = update_grab(ui.ctx(), grab, &sheets, true, true, swipe, |_| Some(7)) {
                 done = Some(t);
             }
         });
@@ -771,6 +835,100 @@ mod tests {
             t += 0.05;
         }
         assert_eq!(done, Some(7));
+        assert!(grab.is_none());
+    }
+
+    #[test]
+    fn a_swipe_from_the_middle_turns_the_page() {
+        let ctx = Context::default();
+        let mut grab = None;
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.0,
+            vec![
+                egui::Event::PointerMoved(pos2(600.0, 300.0)),
+                button(600.0, 300.0, true),
+            ],
+            true,
+        );
+        assert!(grab.as_ref().is_some_and(|g| !g.holds() && !g.active()));
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.05,
+            vec![egui::Event::PointerMoved(pos2(500.0, 305.0))],
+            true,
+        );
+        assert!(grab.as_ref().is_some_and(|g| g.active() && g.forward));
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.10,
+            vec![egui::Event::PointerMoved(pos2(250.0, 310.0))],
+            true,
+        );
+        let mut done = frame_with(
+            &ctx,
+            &mut grab,
+            0.15,
+            vec![button(250.0, 310.0, false)],
+            true,
+        );
+        let mut t = 0.2;
+        while done.is_none() && t < 2.0 {
+            done = frame_with(&ctx, &mut grab, t, vec![], true);
+            t += 0.05;
+        }
+        assert_eq!(done, Some(7));
+    }
+
+    #[test]
+    fn a_vertical_drag_or_a_tap_is_not_a_swipe() {
+        let ctx = Context::default();
+        let mut grab = None;
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.0,
+            vec![
+                egui::Event::PointerMoved(pos2(600.0, 300.0)),
+                button(600.0, 300.0, true),
+            ],
+            true,
+        );
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.05,
+            vec![egui::Event::PointerMoved(pos2(605.0, 400.0))],
+            true,
+        );
+        assert!(grab.is_none());
+        frame_with(
+            &ctx,
+            &mut grab,
+            0.5,
+            vec![button(605.0, 400.0, false)],
+            true,
+        );
+        frame_with(
+            &ctx,
+            &mut grab,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(pos2(600.0, 300.0)),
+                button(600.0, 300.0, true),
+            ],
+            true,
+        );
+        frame_with(
+            &ctx,
+            &mut grab,
+            1.1,
+            vec![button(600.0, 300.0, false)],
+            true,
+        );
         assert!(grab.is_none());
     }
 
