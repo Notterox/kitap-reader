@@ -1,6 +1,6 @@
-//! PDF support: a single background thread owns PDFium (which is not
-//! thread-safe and can only be bound once per process) and renders pages on
-//! request; [`PdfView`] lays pages out in a continuous vertical strip.
+//! PDF support: a background thread parses the document and renders pages on
+//! request with hayro (a pure-Rust PDF renderer), and extracts each page's
+//! text layer for search and selection; [`PdfView`] lays pages out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,18 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use egui::{Color32, ColorImage, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
-use pdfium_render::prelude::*;
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::util::TransformExt;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterCache, InterpreterSettings,
+    SoftMask, interpret_page,
+};
+use hayro::hayro_syntax::object::{Array, Dict, ObjectIdentifier, String as PdfString};
+use hayro::hayro_syntax::page::Page;
+use hayro::hayro_syntax::{LoadPdfError, Pdf};
+use hayro::kurbo::{self, Affine, BezPath, Point};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 use crate::book::TocEntry;
 use crate::config::{PageTurn, Settings, ZoomMode};
@@ -85,7 +96,7 @@ impl PdfService {
         let (tx, worker_rx) = channel();
         let (worker_tx, rx) = channel();
         std::thread::Builder::new()
-            .name("pdfium".into())
+            .name("pdf".into())
             .spawn(move || worker(worker_rx, worker_tx, ctx))
             .expect("cannot spawn PDF thread");
         Self { tx, rx, next_id: 1 }
@@ -121,82 +132,9 @@ impl PdfService {
     }
 }
 
-/// PDFium built into the executable (see build.rs), so the app is one file.
-#[cfg(embedded_pdfium)]
-const EMBEDDED_PDFIUM: Option<&[u8]> = Some(include_bytes!(env!("KITAP_PDFIUM_DLL")));
-#[cfg(not(embedded_pdfium))]
-const EMBEDDED_PDFIUM: Option<&[u8]> = None;
-
-/// Finds PDFium: a pdfium.dll next to the program wins (a newer one can be
-/// dropped in), then the copy built into the program, then the system one.
-fn bind_pdfium() -> Result<Pdfium, String> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            dirs.push(dir.to_path_buf());
-            dirs.push(dir.join("pdfium"));
-        }
-    }
-    for dir in dirs {
-        let lib = Pdfium::pdfium_platform_library_name_at_path(&dir);
-        if lib.exists() {
-            return Pdfium::bind_to_library(&lib)
-                .map(Pdfium::new)
-                .map_err(|e| format!("cannot load {}: {e}", lib.display()));
-        }
-    }
-    if let Some(bytes) = EMBEDDED_PDFIUM {
-        let lib = extract_embedded(bytes)?;
-        return Pdfium::bind_to_library(&lib)
-            .map(Pdfium::new)
-            .map_err(|e| format!("cannot load {}: {e}", lib.display()));
-    }
-    Pdfium::bind_to_system_library()
-        .map(Pdfium::new)
-        .map_err(|_| "pdfium.dll was not found next to the program; PDF files cannot be opened".to_string())
-}
-
-/// Writes the built-in PDFium out once, named by its content hash, to
-/// `%LOCALAPPDATA%\Kitap Reader\cache`; later starts reuse it. Windows can
-/// only load a DLL from a file.
-fn extract_embedded(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
-    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
-    let dir = directories::ProjectDirs::from("", "", crate::config::APP_NAME)
-        .map(|d| d.cache_dir().to_path_buf())
-        .unwrap_or_else(std::env::temp_dir);
-    let lib = dir.join(format!("pdfium-{hash:016x}.dll"));
-    if std::fs::metadata(&lib).is_ok_and(|m| m.len() == bytes.len() as u64) {
-        return Ok(lib);
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Write under a unique name, then move into place, so two app windows
-    // starting at once never load a half-written file.
-    let tmp = dir.join(format!("pdfium-{hash:016x}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    if std::fs::rename(&tmp, &lib).is_err() {
-        // Another instance won the race and may have the DLL loaded.
-        let _ = std::fs::remove_file(&tmp);
-        if !lib.exists() {
-            return Err(format!("cannot write {}", lib.display()));
-        }
-    }
-    Ok(lib)
-}
-
 fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
-    let pdfium = match bind_pdfium() {
-        Ok(p) => p,
-        Err(e) => {
-            log::error!("{e}");
-            for req in rx {
-                if let Req::Open { reply, .. } = req {
-                    let _ = reply.send(Err(e.clone()));
-                }
-            }
-            return;
-        }
-    };
-    let mut doc: Option<(u64, PdfDocument)> = None;
+    let settings = InterpreterSettings::default();
+    let mut doc: Option<(u64, Pdf)> = None;
     let mut queue: VecDeque<Req> = VecDeque::new();
 
     loop {
@@ -218,17 +156,20 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
         match req {
             Req::Open { id, path, reply } => {
                 doc = None;
-                match pdfium.load_pdf_from_file(&path, None) {
-                    Ok(d) => {
-                        let info = doc_info(&d);
-                        doc = Some((id, d));
+                let opened = std::fs::read(&path).map_err(|e| format!("cannot read PDF: {e}")).and_then(|data| {
+                    Pdf::new(data).map_err(|e| match e {
+                        LoadPdfError::Decryption(_) => "this PDF is password protected".to_string(),
+                        _ => "cannot open PDF: the file is damaged or not a PDF".to_string(),
+                    })
+                });
+                match opened {
+                    Ok(pdf) => {
+                        let info = doc_info(&pdf);
+                        doc = Some((id, pdf));
                         let _ = reply.send(Ok(info));
                     }
-                    Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => {
-                        let _ = reply.send(Err("this PDF is password protected".into()));
-                    }
                     Err(e) => {
-                        let _ = reply.send(Err(format!("cannot open PDF: {e}")));
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
@@ -238,45 +179,44 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
                 }
             }
             Req::Render { id, page, width_px, filter, generation, .. } => {
-                let Some((doc_id, d)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
+                let Some((doc_id, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
                 if let Some((vid, (first, last))) = latest_visible {
                     if vid == *doc_id && (page + 1 < first || page > last + 1) {
                         let _ = tx.send(Resp::Skipped { id, page, width_px });
                         continue;
                     }
                 }
-                match render_page(d, page, width_px, &filter) {
-                    Ok(image) => {
+                match render_page(pdf, page, width_px, &settings) {
+                    Some((w, h, mut rgba)) => {
+                        filter.apply(&mut rgba);
+                        let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                         let _ = tx.send(Resp::Rendered { id, page, width_px, generation, image });
                     }
-                    Err(e) => {
-                        let _ = tx.send(Resp::Error { id, msg: format!("page {}: {e}", page + 1) });
+                    None => {
+                        let _ = tx.send(Resp::Error { id, msg: format!("page {}: cannot render", page + 1) });
                         let _ = tx.send(Resp::Skipped { id, page, width_px });
                     }
                 }
                 ctx.request_repaint();
             }
             Req::Cover { id, out } => {
-                let Some((_, d)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
-                let result = d.pages().get(0).map_err(|e| e.to_string()).and_then(|p| {
-                    let bmp = p
-                        .render_with_config(&PdfRenderConfig::new().set_target_width(crate::covers::WIDTH as Pixels))
-                        .map_err(|e| e.to_string())?;
-                    crate::covers::save_rgba(&bmp.as_rgba_bytes(), bmp.width() as u32, bmp.height() as u32, &out)
-                });
+                let Some((_, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
+                let result = render_page(pdf, 0, crate::covers::WIDTH, &settings)
+                    .ok_or_else(|| "cannot render page 1".to_string())
+                    .and_then(|(w, h, rgba)| crate::covers::save_rgba(&rgba, w as u32, h as u32, &out));
                 if let Err(e) = result {
                     log::warn!("cannot make PDF cover: {e}");
                 }
             }
             Req::Text { id, page } => {
-                let Some((_, d)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
-                let chars = page_chars(d, page);
+                let Some((_, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
+                let chars = pdf.pages().get(page).map(|p| page_chars(p, &settings)).unwrap_or_default();
                 let _ = tx.send(Resp::Text { id, page, chars });
                 ctx.request_repaint();
             }
             Req::Search { id, query, generation } => {
-                let Some((_, d)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
-                let hits = search(d, &query);
+                let Some((_, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
+                let hits = search(pdf, &query, &settings);
                 let _ = tx.send(Resp::SearchDone { id, generation, hits });
                 ctx.request_repaint();
             }
@@ -284,79 +224,224 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
     }
 }
 
-fn doc_info(doc: &PdfDocument) -> DocInfo {
-    let page_sizes = doc
-        .pages()
-        .page_sizes()
-        .unwrap_or_default()
+/// Text from the document info dictionary or an outline title: UTF-16BE
+/// with a byte-order mark, UTF-8 with one, or PDFDocEncoding (Latin-1 for
+/// the printable range).
+fn pdf_text(bytes: &[u8]) -> String {
+    let s = if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
+    };
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()
+}
+
+fn doc_info(pdf: &Pdf) -> DocInfo {
+    let pages = pdf.pages();
+    let page_sizes = pages
         .iter()
-        .map(|r| [r.width().value.max(1.0), r.height().value.max(1.0)])
+        .map(|p| {
+            let (w, h) = p.render_dimensions();
+            [w.max(1.0), h.max(1.0)]
+        })
         .collect();
+    let meta = pdf.metadata();
+    let text = |b: &Option<Box<[u8]>>| b.as_deref().map(pdf_text).filter(|s| !s.is_empty());
+    DocInfo { page_sizes, toc: outline(pdf), title: text(&meta.title), author: text(&meta.author) }
+}
+
+/// The document outline (bookmarks) as contents entries.
+fn outline(pdf: &Pdf) -> Vec<TocEntry> {
+    let xref = pdf.xref();
+    let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else { return Vec::new() };
+    let page_index: HashMap<ObjectIdentifier, usize> =
+        pdf.pages().iter().enumerate().filter_map(|(i, p)| p.raw().obj_id().map(|id| (id, i))).collect();
     let mut toc = Vec::new();
-    fn walk(b: Option<PdfBookmark>, level: usize, toc: &mut Vec<TocEntry>) {
-        let mut cur = b;
-        let mut guard = 0;
-        while let Some(bm) = cur {
-            guard += 1;
-            if guard > 10_000 || toc.len() > 20_000 {
+    let Some(first) = catalog.get::<Dict<'_>>("Outlines").and_then(|o| o.get::<Dict<'_>>("First")) else { return toc };
+
+    fn walk(item: Dict<'_>, level: usize, catalog: &Dict<'_>, pages: &HashMap<ObjectIdentifier, usize>, toc: &mut Vec<TocEntry>, seen: &mut HashSet<ObjectIdentifier>) {
+        let mut cur = Some(item);
+        while let Some(it) = cur {
+            if toc.len() > 20_000 || it.obj_id().is_some_and(|id| !seen.insert(id)) {
                 return;
             }
-            if let Some(page) = bm.destination().and_then(|d| d.page_index().ok()) {
-                toc.push(TocEntry {
-                    title: bm.title().unwrap_or_default().trim().to_owned(),
-                    level,
-                    target: page.max(0) as usize,
-                });
+            let title = it.get::<PdfString<'_>>("Title").map(|s| pdf_text(s.as_bytes())).unwrap_or_default();
+            let dest = it.get::<Dict<'_>>("A").filter(|a| a.get::<hayro::hayro_syntax::object::Name<'_>>("S").is_some_and(|s| s.as_str() == "GoTo"));
+            let page = match dest {
+                Some(action) => dest_page(&action, "D", catalog, pages),
+                None => dest_page(&it, "Dest", catalog, pages),
+            };
+            if let Some(page) = page {
+                toc.push(TocEntry { title, level, target: page });
             }
             if level < 12 {
-                walk(bm.first_child(), level + 1, toc);
+                if let Some(child) = it.get::<Dict<'_>>("First") {
+                    walk(child, level + 1, catalog, pages, toc, seen);
+                }
             }
-            cur = bm.next_sibling();
+            cur = it.get::<Dict<'_>>("Next");
         }
     }
-    walk(doc.bookmarks().root(), 0, &mut toc);
-    let meta = |tag| {
-        doc.metadata()
-            .get(tag)
-            .map(|t| t.value().trim().to_owned())
-            .filter(|s| !s.is_empty())
+    walk(first, 0, &catalog, &page_index, &mut toc, &mut HashSet::new());
+    toc
+}
+
+/// The page a destination (`key` in `dict`) points at: an explicit
+/// `[page /XYZ ...]` array, or a name looked up in the catalog's `/Dests` or
+/// `/Names /Dests` tree.
+fn dest_page(dict: &Dict<'_>, key: &str, catalog: &Dict<'_>, pages: &HashMap<ObjectIdentifier, usize>) -> Option<usize> {
+    let from_array = |a: &Array<'_>| a.raw_iter().next().and_then(|first| first.as_obj_ref()).and_then(|r| pages.get(&ObjectIdentifier::from(r)).copied());
+    if let Some(a) = dict.get::<Array<'_>>(key) {
+        return from_array(&a);
+    }
+    let name: Vec<u8> = if let Some(n) = dict.get::<hayro::hayro_syntax::object::Name<'_>>(key) {
+        n.as_str().as_bytes().to_vec()
+    } else {
+        dict.get::<PdfString<'_>>(key)?.as_bytes().to_vec()
     };
-    DocInfo {
-        page_sizes,
-        toc,
-        title: meta(PdfDocumentMetadataTagType::Title),
-        author: meta(PdfDocumentMetadataTagType::Author),
+    fn resolve<'a>(d: &Dict<'a>, name: &str) -> Option<Array<'a>> {
+        d.get::<Array<'a>>(name).or_else(|| d.get::<Dict<'a>>(name)?.get::<Array<'a>>("D"))
+    }
+    if let (Some(d), Ok(n)) = (catalog.get::<Dict<'_>>("Dests"), std::str::from_utf8(&name)) {
+        if let Some(a) = resolve(&d, n) {
+            return from_array(&a);
+        }
+    }
+    let tree = catalog.get::<Dict<'_>>("Names")?.get::<Dict<'_>>("Dests")?;
+    let found = name_tree_lookup(&tree, &name, 0)?;
+    from_array(&found)
+}
+
+/// Finds `name` in a PDF name tree; values are destination arrays or
+/// dictionaries with a `/D` array.
+fn name_tree_lookup<'a>(node: &Dict<'a>, name: &[u8], depth: usize) -> Option<Array<'a>> {
+    if depth > 32 {
+        return None;
+    }
+    use hayro::hayro_syntax::object::Object;
+    if let Some(names) = node.get::<Array<'a>>("Names") {
+        // [key1 value1 key2 value2 ...]; values may be arrays or dicts with /D.
+        let items: Vec<Object<'a>> = names.iter::<Object<'a>>().collect();
+        for pair in items.chunks_exact(2) {
+            if let Object::String(key) = &pair[0] {
+                if key.as_bytes() == name {
+                    return match &pair[1] {
+                        Object::Array(a) => Some(a.clone()),
+                        Object::Dict(d) => d.get::<Array<'a>>("D"),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    let kids = node.get::<Array<'a>>("Kids")?;
+    kids.iter::<Dict<'a>>().find_map(|kid| name_tree_lookup(&kid, name, depth + 1))
+}
+
+/// Renders a page `width_px` wide (at most `MAX_TEXTURE_PX` tall) on white,
+/// returning straight RGBA.
+fn render_page(pdf: &Pdf, page: usize, width_px: u32, settings: &InterpreterSettings) -> Option<(usize, usize, Vec<u8>)> {
+    let pages = pdf.pages();
+    let p = pages.get(page)?;
+    let (w, h) = p.render_dimensions();
+    let mut scale = width_px as f32 / w.max(1.0);
+    if h * scale > MAX_TEXTURE_PX as f32 {
+        scale = MAX_TEXTURE_PX as f32 / h.max(1.0);
+    }
+    let cache = RenderCache::new();
+    let pixmap = hayro::render(
+        p,
+        &cache,
+        settings,
+        &RenderSettings::default(),
+        &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
+    );
+    // The background is opaque, so premultiplied and straight RGBA are equal.
+    Some((pixmap.width() as usize, pixmap.height() as usize, pixmap.data_as_u8_slice().to_vec()))
+}
+
+/// Collects a page's text with character boxes (PDF points, origin top-left),
+/// inserting spaces and line breaks where the glyph positions call for them.
+struct TextCollector {
+    chars: Vec<PdfChar>,
+    /// Baseline and right edge of the last glyph, and its em height.
+    last: Option<(Point, f64, f64)>,
+}
+
+impl TextCollector {
+    fn push_glyph(&mut self, text: &str, transform: Affine, advance: f64) {
+        // Glyph space is 1000 units per em; use the em box from descender to ascender.
+        let corners = [(0.0, -200.0), (advance, -200.0), (advance, 800.0), (0.0, 800.0)].map(|(x, y)| transform * Point::new(x, y));
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for c in corners {
+            x0 = x0.min(c.x);
+            y0 = y0.min(c.y);
+            x1 = x1.max(c.x);
+            y1 = y1.max(c.y);
+        }
+        let origin = transform * Point::ORIGIN;
+        let em = (y1 - y0).max(0.1);
+        if let Some((prev, prev_right, prev_em)) = self.last {
+            let line_gap = (origin.y - prev.y).abs() > 0.5 * em.max(prev_em) || origin.x + 0.5 * em < prev.x - 2.0 * prev_em;
+            if line_gap {
+                if self.chars.last().is_some_and(|c| c.c != '\n') {
+                    self.chars.push(PdfChar { c: '\n', r: [0.0; 4] });
+                }
+            } else if x0 - prev_right > 0.15 * em && self.chars.last().is_some_and(|c| !c.c.is_whitespace()) {
+                self.chars.push(PdfChar { c: ' ', r: [0.0; 4] });
+            }
+        }
+        let mut cs = text.chars();
+        if let Some(first) = cs.next() {
+            self.chars.push(PdfChar { c: first, r: [x0 as f32, y0 as f32, x1 as f32, y1 as f32] });
+            // Ligatures and other multi-character glyphs share the glyph's box.
+            for c in cs {
+                self.chars.push(PdfChar { c, r: [x0 as f32, y0 as f32, x1 as f32, y1 as f32] });
+            }
+        }
+        self.last = Some((origin, x1, em));
     }
 }
 
-fn render_page(doc: &PdfDocument, page: usize, width_px: u32, filter: &PdfFilter) -> Result<ColorImage, PdfiumError> {
-    let p = doc.pages().get(page as PdfPageIndex)?;
-    let config = PdfRenderConfig::new()
-        .set_target_width(width_px as Pixels)
-        .set_maximum_height(MAX_TEXTURE_PX as Pixels)
-        .render_form_data(true);
-    let bitmap = p.render_with_config(&config)?;
-    let (w, h) = (bitmap.width() as usize, bitmap.height() as usize);
-    let mut rgba = bitmap.as_rgba_bytes();
-    filter.apply(&mut rgba);
-    Ok(ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+impl<'a> Device<'a> for TextCollector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        // Invisible text (OCR layers of scanned PDFs) counts too.
+        for g in run.glyphs() {
+            let text = match g.as_unicode() {
+                Some(hayro::hayro_interpret::hayro_cmap::BfString::Char(c)) => c.to_string(),
+                Some(hayro::hayro_interpret::hayro_cmap::BfString::String(s)) => s,
+                None => continue,
+            };
+            let advance = match &**g {
+                Glyph::Outline(o) => o.advance_width(),
+                Glyph::Type3(t) => t.advance_width(),
+            }
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .unwrap_or(500.0) as f64;
+            self.push_glyph(&text, props.transform * g.transform(), advance);
+        }
+    }
 }
 
-fn page_chars(doc: &PdfDocument, page: usize) -> Vec<PdfChar> {
-    let Ok(p) = doc.pages().get(page as PdfPageIndex) else { return Vec::new() };
-    let h = p.height().value;
-    let Ok(text) = p.text() else { return Vec::new() };
-    text.chars()
-        .iter()
-        .filter_map(|ch| {
-            let c = ch.unicode_char()?;
-            let r = ch
-                .loose_bounds()
-                .map(|b| [b.left().value, h - b.top().value, b.right().value, h - b.bottom().value])
-                .unwrap_or([0.0; 4]);
-            Some(PdfChar { c, r })
-        })
-        .collect()
+fn page_chars(page: &Page<'_>, settings: &InterpreterSettings) -> Vec<PdfChar> {
+    let cache = InterpreterCache::new();
+    let transform = page.initial_transform(true).to_kurbo();
+    let (w, h) = page.render_dimensions();
+    let bbox = kurbo::Rect::new(0.0, 0.0, w as f64, h as f64);
+    let mut ctx = Context::new(transform, bbox, &cache, page.xref(), settings.clone());
+    let mut collector = TextCollector { chars: Vec::new(), last: None };
+    interpret_page(page, &mut ctx, &mut collector);
+    collector.chars
 }
 
 fn is_newline(c: char) -> bool {
@@ -415,28 +500,43 @@ fn closest_in_line(chars: &[PdfChar], start: usize, x: f32) -> usize {
         .unwrap_or(a)
 }
 
-fn search(doc: &PdfDocument, query: &str) -> Vec<SearchHit> {
+/// Case-insensitive search over the pages' text layers; line breaks match
+/// spaces. Each hit's boxes are merged per line.
+fn search(pdf: &Pdf, query: &str, settings: &InterpreterSettings) -> Vec<SearchHit> {
+    let fold = |c: char| if c == '\n' { ' ' } else { c.to_lowercase().next().unwrap_or(c) };
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
-    let mut total = 0;
-    let options = PdfSearchOptions::new();
-    for (i, page) in doc.pages().iter().enumerate() {
-        let h = page.height().value;
-        let Ok(text) = page.text() else { continue };
-        let Ok(s) = text.search(query, &options) else { continue };
-        while let Some(segments) = s.find_next() {
-            let rects: Vec<[f32; 4]> = segments
-                .iter()
-                .map(|seg| {
-                    let b = seg.bounds();
-                    [b.left().value, h - b.top().value, b.right().value, h - b.bottom().value]
-                })
-                .collect();
-            if !rects.is_empty() {
-                hits.push(SearchHit { page: i, rects });
-                total += 1;
-            }
-            if total >= 5000 {
-                return hits;
+    for (i, page) in pdf.pages().iter().enumerate() {
+        let chars = page_chars(page, settings);
+        let hay: Vec<char> = chars.iter().map(|c| fold(c.c)).collect();
+        let mut start = 0;
+        while start + needle.len() <= hay.len() {
+            if hay[start..start + needle.len()] == needle[..] {
+                let mut rects: Vec<[f32; 4]> = Vec::new();
+                for ch in chars[start..start + needle.len()].iter().filter(|c| c.has_box()) {
+                    match rects.last_mut() {
+                        // Same line: widen the box.
+                        Some(r) if (ch.r[1] - r[1]).abs() < 0.5 * (r[3] - r[1]) => {
+                            r[0] = r[0].min(ch.r[0]);
+                            r[2] = r[2].max(ch.r[2]);
+                            r[1] = r[1].min(ch.r[1]);
+                            r[3] = r[3].max(ch.r[3]);
+                        }
+                        _ => rects.push(ch.r),
+                    }
+                }
+                if !rects.is_empty() {
+                    hits.push(SearchHit { page: i, rects });
+                    if hits.len() >= 5000 {
+                        return hits;
+                    }
+                }
+                start += needle.len();
+            } else {
+                start += 1;
             }
         }
     }
@@ -1764,5 +1864,21 @@ impl PdfView {
         }
         self.textures.retain(|p, _| *p + 6 >= cur && *p <= cur + 8);
         events
+    }
+}
+
+#[cfg(test)]
+mod hayro_tests {
+    /// Outline check against a real PDF; set KITAP_TEST_PDF to run it.
+    #[test]
+    fn outline_from_real_pdf() {
+        let Ok(path) = std::env::var("KITAP_TEST_PDF") else { return };
+        let pdf = hayro::hayro_syntax::Pdf::new(std::fs::read(path).unwrap()).unwrap();
+        let toc = super::outline(&pdf);
+        for e in toc.iter().take(6) {
+            println!("{:>2} {}{} -> p{}", e.level, "  ".repeat(e.level), e.title, e.target + 1);
+        }
+        println!("{} entries", toc.len());
+        assert!(!toc.is_empty());
     }
 }

@@ -1,3 +1,1 @@
 /target
-# Prebuilt PDFium binary: fetch with scripts/fetch-pdfium.ps1
-/vendor/pdfium/pdfium.dll
