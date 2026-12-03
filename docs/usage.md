@@ -26,13 +26,16 @@ DjVu scans are shown the same way as PDFs, so wherever this page says PDF, it me
 
 Commands (`:`): `open [path]`, `set fontsize 20`, `set font Georgia`, `set width 70`,
 `set spacing 1.8`, `set layout pages|scroll`, `set twopages` / `notwopages`,
-`set turn curl|slide|none`, `set justify` / `nojustify`,
+`set turn curl|slide|none`, `set wheel 3` (mouse wheel scroll speed), `set justify` / `nojustify`,
 `set pdf-filter recolor|keep-colors|invert|sepia|grayscale|off`, `set zoom width|page|150`,
 `dark`, `white`, `toc`, `library`, `settings`, `register`, `help`, `q`.
 
 ## Mouse
 
-In page mode `j`/`k`, arrows, Space and the wheel (one notch, one page) turn pages.
+In page mode `j`/`k`, arrows, Space and the wheel (one notch, one page) turn pages. A PDF page
+taller than the window scrolls first; the next notch at its bottom (or top) turns the page.
+In scroll layout the wheel moves about 150 points per notch; *Mouse wheel scroll speed* in
+Settings › *Library, startup and keys* (or `:set wheel 2`) changes that.
 Ctrl+wheel changes the text size by about one point per notch.
 
 Selecting: drag over text in books and PDFs; double-click selects a word, triple-click a

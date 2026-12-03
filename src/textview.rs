@@ -751,7 +751,7 @@ impl TextView {
 
         // Input.
         if resp.hovered() {
-            let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta.y * settings.app.wheel_speed, i.zoom_delta()));
             if zoom != 1.0 {
                 events.font_delta = self.font_zoom.feed(zoom);
             } else {
@@ -1405,11 +1405,11 @@ impl TextView {
         // Input: wheel and edge clicks turn pages, the centre toggles the controls.
         let held = self.pg.grab.is_some();
         if resp.hovered() && !held {
-            let (raw, zoom, now) = ui.input(|i| (crate::input::raw_wheel(i), i.zoom_delta(), i.time));
+            let (lines, zoom, now) = ui.input(|i| (crate::input::wheel_lines(i), i.zoom_delta(), i.time));
             if zoom != 1.0 {
                 events.font_delta = self.font_zoom.feed(zoom);
             } else {
-                self.pg.turn += self.wheel.feed(-raw, now);
+                self.pg.turn += self.wheel.feed(&lines, now);
             }
         }
         if !held {

@@ -721,6 +721,7 @@ impl App {
             ("width", Some(v)) => t.width_chars = v.clamp(20.0, 200.0),
             ("spacing" | "linespacing", Some(v)) => t.line_spacing = v.clamp(1.0, 3.0),
             ("indent", Some(v)) => t.indent = v.clamp(0.0, 5.0),
+            ("wheel", Some(v)) => self.settings.app.wheel_speed = v.clamp(0.5, 10.0),
             ("justify", _) => t.justify = true,
             ("nojustify", _) => t.justify = false,
             ("dark", _) => self.settings.dark_page = true,
@@ -1761,6 +1762,15 @@ impl App {
             ui.label(RichText::new("Your place in every book is remembered either way.").small().color(theme::TEXT3));
             ui.checkbox(&mut a.status_always, "Always show the status line while reading (Ctrl+N)");
             ui.checkbox(&mut a.smooth_scroll, "Smooth scrolling for keys");
+            ui.horizontal(|ui| {
+                ui.label("Mouse wheel scroll speed");
+                egui::ComboBox::from_id_salt("wheel-speed").selected_text(format!("{}×", a.wheel_speed)).show_ui(ui, |ui| {
+                    for s in [1.0, 2.0, 3.0, 4.0, 5.0] {
+                        let label = if s == 3.0 { "3× (default)".to_owned() } else { format!("{s}×") };
+                        ui.selectable_value(&mut a.wheel_speed, s, label);
+                    }
+                });
+            });
             ui.checkbox(&mut a.custom_title_bar, "Dark custom title bar");
             ui.checkbox(&mut a.check_updates, "Check for updates when the app starts");
             ui.horizontal(|ui| {

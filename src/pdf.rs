@@ -29,6 +29,10 @@ use crate::library::Position;
 use crate::theme;
 
 const PT_TO_SCREEN: f32 = 96.0 / 72.0;
+/// Pan values that show the top / bottom of a page taller than the view
+/// (clamped to its scroll range when drawn).
+const TOP: Vec2 = Vec2::new(0.0, f32::NEG_INFINITY);
+const BOTTOM: Vec2 = Vec2::new(0.0, f32::INFINITY);
 const MAX_TEXTURE_PX: u32 = 8192;
 
 pub struct DocInfo {
@@ -639,6 +643,14 @@ pub struct PdfView {
     pan: Vec2,
     turn: i32,
     wheel: crate::input::WheelPager,
+    /// When the wheel last turned a page: its smooth scrolling should not
+    /// then move the new page.
+    wheel_turned_at: f64,
+    /// The next backward turn shows the page's bottom (scrolling up into it).
+    back_to_bottom: bool,
+    /// A page of the most common size, to decide on one or two pages per
+    /// spread for the whole document.
+    typical_page: Option<usize>,
     slide: Option<(usize, f32, f64)>,
     /// A page held by the mouse (page-curl mode); the target is the spread start.
     grab: Option<crate::curl::Grab<usize>>,
@@ -701,9 +713,12 @@ impl PdfView {
             two: false,
             page_zoom: ZoomMode::FitPage,
             page_scale: 1.0,
-            pan: Vec2::ZERO,
+            pan: TOP,
             turn: 0,
             wheel: Default::default(),
+            wheel_turned_at: f64::NEG_INFINITY,
+            back_to_bottom: false,
+            typical_page: None,
             slide: None,
             grab: None,
             peek: None,
@@ -842,7 +857,7 @@ impl PdfView {
                 Action::FitPage => self.page_zoom = ZoomMode::FitPage,
                 _ => return self.handle_jump(action),
             }
-            self.pan = Vec2::ZERO;
+            self.pan = TOP;
             return true;
         }
         match action {
@@ -1108,7 +1123,7 @@ impl PdfView {
 
         // Mouse: wheel scrolls, Ctrl+wheel zooms, drag pans, click toggles controls.
         if resp.hovered() || resp.dragged() {
-            let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            let (delta, zoom) = ui.input(|i| (i.smooth_scroll_delta * settings.app.wheel_speed, i.zoom_delta()));
             if zoom != 1.0 {
                 self.zoom_by(zoom);
                 if let Some(a) = self.anchor.take() {
@@ -1619,7 +1634,7 @@ impl PdfView {
             self.spread_start(start - 1)
         };
         self.current_page = next;
-        self.pan = Vec2::ZERO;
+        self.pan = TOP;
         true
     }
 
@@ -1633,14 +1648,31 @@ impl PdfView {
         (moved && self.same_layout(here, there)).then_some(there)
     }
 
-    /// Whether two spreads have the same number and sizes of pages.
+    /// Whether two spreads have the same number of pages, of about the same
+    /// size. Scans differ by a few points from page to page; the curl still
+    /// looks right for those.
     fn same_layout(&self, a: usize, b: usize) -> bool {
         let (a, b) = (self.spread_pages(a), self.spread_pages(b));
+        let close = |p: f32, q: f32| (p - q).abs() <= 0.05 * p.max(q);
         a.len() == b.len()
             && a.iter().zip(&b).all(|(&x, &y)| {
                 let (sx, sy) = (self.info.page_sizes[x], self.info.page_sizes[y]);
-                (sx[0] - sy[0]).abs() < 0.5 && (sx[1] - sy[1]).abs() < 0.5
+                close(sx[0], sy[0]) && close(sx[1], sy[1])
             })
+    }
+
+    /// The page with the median width and height (the cover and odd pages
+    /// like fold-outs don't decide the layout).
+    fn typical_page(&mut self) -> usize {
+        let n = self.page_count();
+        *self.typical_page.get_or_insert_with(|| {
+            let mut idx: Vec<usize> = (1.min(n.saturating_sub(1))..n).collect();
+            idx.sort_by(|&a, &b| {
+                let (sa, sb) = (self.info.page_sizes[a], self.info.page_sizes[b]);
+                (sa[0] * sa[1]).total_cmp(&(sb[0] * sb[1]))
+            });
+            idx.get(idx.len() / 2).copied().unwrap_or(0)
+        })
     }
 
     fn spread_scale(&self, pages: &[usize], view: Vec2) -> f32 {
@@ -1665,8 +1697,10 @@ impl PdfView {
         let sizes: Vec<Vec2> = pages.iter().map(|&p| vec2(self.info.page_sizes[p][0], self.info.page_sizes[p][1]) * scale).collect();
         let gap = 6.0;
         let total = vec2(sizes.iter().map(|s| s.x).sum::<f32>() + gap * (sizes.len() as f32 - 1.0), sizes.iter().map(|s| s.y).fold(0.0, f32::max));
-        let origin = rect.center() - total / 2.0 - self.pan + vec2(x_off, 0.0);
-        let origin = pos2(origin.x, if total.y > rect.height() { rect.top() + 16.0 - self.pan.y } else { origin.y });
+        // Pages larger than the view scroll within this range; TOP / BOTTOM
+        // (infinite pan) land on its ends.
+        let room = ((total - rect.size()) / 2.0 + vec2(16.0, 16.0)).max(Vec2::ZERO);
+        let origin = rect.center() - total / 2.0 - self.pan.clamp(-room, room) + vec2(x_off, 0.0);
         let visible = (pages[0], *pages.last().unwrap());
         let mut x = origin.x;
         let mut rects = Vec::with_capacity(pages.len());
@@ -1688,9 +1722,9 @@ impl PdfView {
         }
         // Two pages when that doesn't make them much smaller than one page alone.
         let two = settings.app.two_pages && n > 2 && {
-            let p = self.current_page.clamp(1, n - 2);
+            let p = self.typical_page();
             let single = self.spread_scale(&[p], rect.size());
-            let pair = self.spread_scale(&[p, p + 1], rect.size());
+            let pair = self.spread_scale(&[p, p], rect.size());
             pair >= single * 0.8
         };
         if two != self.two {
@@ -1699,7 +1733,7 @@ impl PdfView {
         }
         if let Some(a) = self.anchor.take() {
             self.current_page = a.index.min(n - 1);
-            self.pan = Vec2::ZERO;
+            self.pan = TOP;
         }
         self.current_page = self.spread_start(self.current_page.min(n - 1));
 
@@ -1727,7 +1761,7 @@ impl PdfView {
                 crate::curl::GrabEvent::Tap(forward) if settings.text.click_to_turn => self.turn += if forward { 1 } else { -1 },
                 crate::curl::GrabEvent::Done(start) => {
                     self.current_page = start;
-                    self.pan = Vec2::ZERO;
+                    self.pan = TOP;
                 }
                 _ => {}
             }
@@ -1761,13 +1795,34 @@ impl PdfView {
         let held = self.grab.is_some();
 
         if (resp.hovered() || resp.dragged()) && !held {
-            let (delta, raw, zoom, now) = ui.input(|i| (i.smooth_scroll_delta, crate::input::raw_wheel(i), i.zoom_delta(), i.time));
+            let (delta, lines, zoom, now) =
+                ui.input(|i| (i.smooth_scroll_delta * settings.app.wheel_speed, crate::input::wheel_lines(i), i.zoom_delta(), i.time));
             if zoom != 1.0 {
                 self.page_zoom = ZoomMode::Custom((scale * zoom / PT_TO_SCREEN).clamp(0.25, 5.0));
-            } else if room.y > 0.0 && delta.y != 0.0 {
-                self.pan.y -= delta.y;
+            } else if room.y > 0.0 {
+                // A page taller than the view scrolls; at its bottom (or top)
+                // the next notch turns the page.
+                let dir: f32 = lines.iter().sum();
+                let pan_y = self.pan.y.clamp(-room.y, room.y);
+                let at_edge = (dir > 0.0 && pan_y >= room.y - 0.5) || (dir < 0.0 && pan_y <= -room.y + 0.5);
+                if at_edge {
+                    let t = self.wheel.feed(&lines, now);
+                    if t != 0 {
+                        self.turn += t;
+                        self.back_to_bottom = t < 0;
+                        self.wheel_turned_at = now;
+                    }
+                } else {
+                    if dir != 0.0 {
+                        self.wheel.reset();
+                    }
+                    // The rest of a notch that turned the page doesn't scroll the new one.
+                    if now - self.wheel_turned_at > 0.3 {
+                        self.pan.y = pan_y - delta.y;
+                    }
+                }
             } else {
-                self.turn += self.wheel.feed(-raw, now);
+                self.turn += self.wheel.feed(&lines, now);
             }
         }
         self.view_rect = rect;
@@ -1809,6 +1864,10 @@ impl PdfView {
                 }
             }
             self.turn = 0;
+            if moved && !forward && std::mem::take(&mut self.back_to_bottom) {
+                self.pan = BOTTOM;
+            }
+            self.back_to_bottom = false;
             if moved && slide {
                 self.slide = Some((start, if forward { 1.0 } else { -1.0 }, now));
             }
@@ -1858,7 +1917,7 @@ impl PdfView {
         };
         if let Some((forward, top, p, target)) = grabbed {
             let ctx = ui.ctx().clone();
-            let pan = std::mem::take(&mut self.pan);
+            let pan = std::mem::replace(&mut self.pan, TOP);
             let other = crate::curl::capture(&ctx, rect, |pa| {
                 self.draw_spread(pa, service, rect, target, 0.0, ppp);
             });
@@ -1883,7 +1942,7 @@ impl PdfView {
                 let t = ((now - t0) / 0.16) as f32;
                 let e = 1.0 - (1.0 - t).powi(3);
                 let w = rect.width();
-                let pan = std::mem::take(&mut self.pan);
+                let pan = std::mem::replace(&mut self.pan, TOP);
                 self.draw_spread(&painter, service, rect, from, -dir * e * w, ppp);
                 self.pan = pan;
                 self.sheets = self.draw_spread(&painter, service, rect, cur, dir * (1.0 - e) * w, ppp);

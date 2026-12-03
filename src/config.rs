@@ -175,6 +175,9 @@ pub struct AppSettings {
     pub scroll_step: f32,
     /// Animate keyboard scrolling.
     pub smooth_scroll: bool,
+    /// Mouse-wheel scrolling distance, as a multiple of egui's default
+    /// (about 50 points per notch).
+    pub wheel_speed: f32,
     /// Draw our own dark title bar instead of the Windows one.
     pub custom_title_bar: bool,
     /// In paged mode, show two pages side by side when the window is wide enough.
@@ -227,6 +230,7 @@ impl Default for AppSettings {
             controls_timeout: 2.5,
             scroll_step: 60.0,
             smooth_scroll: true,
+            wheel_speed: 3.0,
             custom_title_bar: true,
             two_pages: true,
             page_turn: PageTurn::Curl,

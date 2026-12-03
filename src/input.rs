@@ -1,8 +1,12 @@
 //! Small helpers that turn raw mouse-wheel input into reader actions.
 
-/// Turns wheel movement into page turns: one mouse-wheel notch turns one page.
-/// A short cooldown stops a touchpad swipe (many tiny events) from flipping
-/// through several pages at once.
+/// Turns wheel movement into page turns.
+///
+/// A mouse wheel's notch arrives as one whole line of scrolling and turns one
+/// page, however quickly notches follow each other (fast turns stack up as
+/// leaves in flight). Touchpads and free-spinning wheels send fractions of a
+/// line; those add up to a turn, with a cooldown so one swipe and its momentum
+/// turn a single page.
 #[derive(Default)]
 pub struct WheelPager {
     acc: f32,
@@ -10,50 +14,65 @@ pub struct WheelPager {
 }
 
 impl WheelPager {
-    /// Wheel distance (points) that turns a page. A notch is ~50 points.
-    const THRESHOLD: f32 = 12.0;
-    const COOLDOWN: f64 = 0.22;
+    /// Fractional scrolling (in lines) that turns a page.
+    const THRESHOLD: f32 = 0.5;
+    const COOLDOWN: f64 = 0.3;
 
-    /// `delta`: raw wheel movement this frame (positive = towards the end).
-    /// Returns the pages to turn (-1, 0 or 1).
-    pub fn feed(&mut self, delta: f32, now: f64) -> i32 {
-        if delta == 0.0 {
-            return 0;
+    /// `lines`: this frame's wheel events in lines (positive = towards the
+    /// end), from [`wheel_lines`]. Returns the pages to turn.
+    pub fn feed(&mut self, lines: &[f32], now: f64) -> i32 {
+        let mut turns = 0;
+        for &d in lines {
+            if d == 0.0 {
+                continue;
+            }
+            if d.abs() >= 0.99 {
+                // Whole notches: one page each.
+                self.acc = 0.0;
+                self.last_turn = now;
+                turns += d.round() as i32;
+                continue;
+            }
+            if self.acc != 0.0 && self.acc.signum() != d.signum() {
+                self.acc = 0.0;
+            }
+            self.acc += d;
+            if self.acc.abs() >= Self::THRESHOLD {
+                let dir = self.acc.signum() as i32;
+                self.acc = 0.0;
+                if now - self.last_turn >= Self::COOLDOWN {
+                    self.last_turn = now;
+                    turns += dir;
+                }
+            }
         }
-        if self.acc != 0.0 && self.acc.signum() != delta.signum() {
-            self.acc = 0.0;
-        }
-        self.acc += delta;
-        if self.acc.abs() < Self::THRESHOLD {
-            return 0;
-        }
-        let dir = self.acc.signum() as i32;
+        turns
+    }
+
+    /// Forgets fractional movement (it went into scrolling instead).
+    pub fn reset(&mut self) {
         self.acc = 0.0;
-        if now - self.last_turn < Self::COOLDOWN {
-            return 0;
-        }
-        self.last_turn = now;
-        dir
     }
 }
 
-/// This frame's mouse-wheel movement in points, unsmoothed (Ctrl+wheel is zoom
-/// and excluded). Positive values move the content down, i.e. towards the start.
-pub fn raw_wheel(i: &egui::InputState) -> f32 {
+/// This frame's mouse-wheel events in lines, unsmoothed, positive towards
+/// the end of the document (Ctrl+wheel is zoom and left out). A notch of an
+/// ordinary wheel is one line.
+pub fn wheel_lines(i: &egui::InputState) -> Vec<f32> {
     i.events
         .iter()
         .filter_map(|e| match e {
             egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.ctrl && !modifiers.command => {
                 let k = match unit {
-                    egui::MouseWheelUnit::Point => 1.0,
-                    egui::MouseWheelUnit::Line => 50.0,
-                    egui::MouseWheelUnit::Page => 500.0,
+                    egui::MouseWheelUnit::Point => 1.0 / 50.0,
+                    egui::MouseWheelUnit::Line => 1.0,
+                    egui::MouseWheelUnit::Page => 10.0,
                 };
-                Some((delta.y + delta.x) * k)
+                Some(-(delta.y + delta.x) * k)
             }
             _ => None,
         })
-        .sum()
+        .collect()
 }
 
 /// Ctrl+wheel text size: about one point per wheel notch, however finely the
@@ -87,15 +106,17 @@ mod tests {
     #[test]
     fn one_notch_turns_one_page() {
         let mut w = WheelPager::default();
-        assert_eq!(w.feed(50.0, 1.0), 1);
-        // The rest of a fast spin within the cooldown is swallowed.
-        assert_eq!(w.feed(50.0, 1.05), 0);
-        assert_eq!(w.feed(50.0, 1.4), 1);
-        assert_eq!(w.feed(-50.0, 2.0), -1);
-        // Tiny touchpad movement does nothing until it adds up.
-        assert_eq!(w.feed(4.0, 3.0), 0);
-        assert_eq!(w.feed(4.0, 3.01), 0);
-        assert_eq!(w.feed(5.0, 3.02), 1);
+        assert_eq!(w.feed(&[1.0], 1.0), 1);
+        // Quick notches each turn a page; a fast spin can send two at once.
+        assert_eq!(w.feed(&[1.0], 1.05), 1);
+        assert_eq!(w.feed(&[2.0], 1.1), 2);
+        assert_eq!(w.feed(&[-1.0, -1.0], 2.0), -2);
+        // Touchpad: fractions add up to one turn, then the momentum is ignored.
+        assert_eq!(w.feed(&[0.2, 0.2], 3.0), 0);
+        assert_eq!(w.feed(&[0.2], 3.01), 1);
+        assert_eq!(w.feed(&[0.3, 0.3], 3.1), 0);
+        assert_eq!(w.feed(&[0.3, 0.3], 3.5), 1);
+        assert_eq!(w.feed(&[], 4.0), 0);
     }
 
     #[test]

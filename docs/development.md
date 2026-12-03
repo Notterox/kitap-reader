@@ -45,7 +45,6 @@ page with its text boxes outlined in red).
   `KITAP_CURL_DRAG=0.3,0.7` holds the turning corner at that spot (fractions of the page),
   for screenshots of the page curl.
 
-Design notes live in `PRODUCT.md` and `.impeccable/`.
 
 ## Releasing
 
