@@ -34,8 +34,12 @@ pub fn ui_strong() -> FontFamily {
 /// Reading fonts offered first in the picker when installed.
 const PREFERRED: &[&str] = &[
     "Sitka", "Georgia", "Charter", "Cambria", "Constantia", "Palatino Linotype", "Book Antiqua",
-    "Literata", "Bookerly", "Segoe UI", "Calibri", "Verdana",
+    "Literata", "Bookerly", "Noto Serif", "Segoe UI", "Calibri", "Verdana",
 ];
+
+/// Serif fonts to fall back on when the chosen one is missing: Windows,
+/// Android, then common Linux ones.
+const SERIF_FALLBACKS: &[&str] = &["Georgia", "Noto Serif", "DejaVu Serif", "Liberation Serif"];
 
 pub struct FontManager {
     db: Option<fontdb::Database>,
@@ -63,6 +67,9 @@ impl FontManager {
         self.db.get_or_insert_with(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
+            // fontdb doesn't know Android's font folder.
+            #[cfg(target_os = "android")]
+            db.load_fonts_dir("/system/fonts");
             db
         })
     }
@@ -146,9 +153,14 @@ impl FontManager {
         let mut family = family.to_owned();
         let mut regular = if family.is_empty() { None } else { self.load(&family, false, false) };
         if regular.is_none() && !family.is_empty() {
-            log::warn!("font “{family}” not found, using Georgia");
-            family = "Georgia".into();
-            regular = self.load(&family, false, false);
+            for fallback in SERIF_FALLBACKS {
+                regular = self.load(fallback, false, false);
+                if regular.is_some() {
+                    log::warn!("font “{family}” not found, using {fallback}");
+                    family = (*fallback).into();
+                    break;
+                }
+            }
         }
         let mut base = ui_list.clone();
         self.bold_axis = false;

@@ -128,6 +128,9 @@ pub struct App {
     update_kind: Option<crate::update::Install>,
     /// Stage the notice last showed (0 found, 1 downloading, 2 ready, 3 failed).
     update_phase: u8,
+    /// Android: books found in the app's Books folder, while the list is open.
+    #[cfg(target_os = "android")]
+    book_choices: Option<Vec<PathBuf>>,
     /// Which app opens each file type (Windows), read when settings show it.
     #[cfg(windows)]
     file_types: Option<Vec<crate::assoc::Status>>,
@@ -209,6 +212,8 @@ impl App {
             update_job: None,
             update_kind: None,
             update_phase: 0,
+            #[cfg(target_os = "android")]
+            book_choices: None,
             #[cfg(windows)]
             file_types: None,
         };
@@ -344,6 +349,50 @@ impl App {
         }
     }
 
+    /// Android, for now: a list of the books in the app's Books folder
+    /// (Android/data/<package>/files/Books). TODO: the system file picker
+    /// (ACTION_OPEN_DOCUMENT) and "Open with" intents.
+    #[cfg(target_os = "android")]
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let dir = std::env::var_os("KITAP_BOOKS_DIR").map(PathBuf::from);
+        let mut files: Vec<PathBuf> = dir
+            .as_deref()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| Format::detect(p).is_some()).collect())
+            .unwrap_or_default();
+        files.sort();
+        if files.is_empty() {
+            let where_ = dir.map(|d| d.display().to_string()).unwrap_or_default();
+            self.error(ctx, format!("No books yet: copy them to {where_}"));
+            return;
+        }
+        self.book_choices = Some(files);
+    }
+
+    #[cfg(target_os = "android")]
+    fn book_choices_ui(&mut self, ctx: &egui::Context) {
+        let Some(files) = self.book_choices.clone() else { return };
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new("Open a book").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.7).show(ui, |ui| {
+                for f in &files {
+                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if ui.add(egui::Button::new(name).min_size(vec2(ui.available_width(), 44.0))).clicked() {
+                        chosen = Some(f.clone());
+                    }
+                }
+            });
+        });
+        if let Some(f) = chosen {
+            self.book_choices = None;
+            self.open(ctx, &f, false);
+        } else if !open {
+            self.book_choices = None;
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let file = rfd::FileDialog::new()
             .set_title("Open a book")
@@ -2343,6 +2392,8 @@ impl eframe::App for App {
         if self.settings_open {
             self.settings_sheet(&ctx);
         }
+        #[cfg(target_os = "android")]
+        self.book_choices_ui(&ctx);
         if self.help_open {
             self.help(&ctx);
         }

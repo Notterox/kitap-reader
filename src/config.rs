@@ -197,7 +197,8 @@ impl Default for Settings {
 impl Default for TextSettings {
     fn default() -> Self {
         Self {
-            font: "Sitka".into(),
+            // Sitka ships with Windows; Android has Noto Serif.
+            font: if cfg!(target_os = "android") { "Noto Serif" } else { "Sitka" }.into(),
             size: 19.0,
             line_spacing: 1.6,
             width_chars: 66.0,
@@ -231,7 +232,8 @@ impl Default for AppSettings {
             scroll_step: 60.0,
             smooth_scroll: true,
             wheel_speed: 3.0,
-            custom_title_bar: true,
+            // A phone or tablet has no window title bar to replace.
+            custom_title_bar: !cfg!(target_os = "android"),
             two_pages: true,
             page_turn: PageTurn::Curl,
             check_updates: true,

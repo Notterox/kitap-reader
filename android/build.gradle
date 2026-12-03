@@ -1,0 +1,6 @@
+// Packages the Rust library (built by scripts/android.ps1 with cargo-ndk into
+// app/src/main/jniLibs) as an APK. Same toolchain as DroidRef: JDK 21,
+// Gradle 9.9.3, Android Gradle plugin 9.5.3.
+plugins {
+    id 'com.android.application' version '9.5.3' apply false
+}

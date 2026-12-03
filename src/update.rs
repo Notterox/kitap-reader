@@ -55,6 +55,7 @@ pub fn check(ctx: egui::Context) -> Receiver<Option<Release>> {
 }
 
 /// HTTPS through Windows' own TLS and certificate store.
+#[cfg(not(target_os = "android"))]
 fn agent(redirects: u32, timeout: Duration) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
@@ -68,6 +69,13 @@ fn agent(redirects: u32, timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Android apps are updated by the store (or by installing a newer APK).
+#[cfg(target_os = "android")]
+fn latest_release(_repo: &str) -> Result<Option<Release>, String> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "android"))]
 fn latest_release(repo: &str) -> Result<Option<Release>, String> {
     let agent = agent(0, Duration::from_secs(15));
     let resp = agent.get(format!("https://github.com/{repo}/releases/latest")).call().map_err(|e| e.to_string())?;
@@ -223,6 +231,12 @@ pub fn download(release: &Release, kind: &Install, ctx: egui::Context) -> Progre
     progress
 }
 
+#[cfg(target_os = "android")]
+fn fetch_checked(_: &Release, _: &str, _: &std::path::Path, _: &Progress, _: &egui::Context) -> Result<(), String> {
+    Err("updates come from the app store on Android".into())
+}
+
+#[cfg(not(target_os = "android"))]
 fn fetch_checked(release: &Release, name: &str, path: &std::path::Path, progress: &Progress, ctx: &egui::Context) -> Result<(), String> {
     use std::io::{Read, Write};
     let agent = agent(10, Duration::from_secs(600));
@@ -282,6 +296,7 @@ fn expected_hash(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
