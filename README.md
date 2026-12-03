@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/icon/kitap.svg" width="64" height="64" alt="" align="middle">&nbsp;Kitap Reader</h1>
+<h1 align="center"><img src="assets/icon/kitap.svg" width="64" height="64" alt="" align="absmiddle">&nbsp;Kitap Reader</h1>
 
 <p align="center"><i>A simple and clean reader for ebooks and PDFs.</i></p>
 
