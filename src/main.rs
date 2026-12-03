@@ -27,13 +27,24 @@ use std::sync::Arc;
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
-    // The installer runs `--register` / `--unregister` to add or remove the
-    // "Open with" entries, then the app exits without opening a window.
+    // The installer runs these, and the app exits without opening a window:
+    // `--register` lists Kitap in "Open with" and Default apps,
+    // `--default=epub,fb2,...` also makes it the default app for those types,
+    // `--unregister` removes all of it.
     #[cfg(windows)]
-    for (flag, action) in [("--register", assoc::register as fn() -> std::io::Result<()>), ("--unregister", assoc::unregister)] {
-        if std::env::args().skip(1).any(|a| a == flag) {
-            if let Err(e) = action() {
-                log::error!("{flag} failed: {e}");
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let defaults = args.iter().find_map(|a| a.strip_prefix("--default="));
+        let result = if args.iter().any(|a| a == "--unregister") {
+            Some(assoc::unregister())
+        } else if args.iter().any(|a| a == "--register") || defaults.is_some() {
+            Some(assoc::register().and_then(|()| defaults.map_or(Ok(()), assoc::set_defaults)))
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            if let Err(e) = result {
+                log::error!("file association change failed: {e}");
                 std::process::exit(1);
             }
             return Ok(());

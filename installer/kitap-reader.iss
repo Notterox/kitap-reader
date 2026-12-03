@@ -47,7 +47,14 @@ CloseApplications=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "openwith"; Description: "Add to Explorer's ""Open with"" menu for PDF, DjVu, EPUB, FB2, MOBI and TXT files"
+Name: "openwith"; Description: "Add to Explorer's ""Open with"" menu and Windows' Default apps"
+Name: "default"; Description: "Open these files with Kitap Reader:"; GroupDescription: "File types"
+Name: "default\epub"; Description: "EPUB"
+Name: "default\fb2"; Description: "FB2"
+Name: "default\mobi"; Description: "MOBI and AZW"
+Name: "default\djvu"; Description: "DjVu"
+Name: "default\pdf"; Description: "PDF"; Flags: unchecked dontinheritcheck
+Name: "default\txt"; Description: "Plain text"; Flags: unchecked dontinheritcheck
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -59,8 +66,44 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Parameters: "--register"; Tasks: openwith; Flags: runhidden waituntilterminated; StatusMsg: "Adding to the ""Open with"" menu..."
+; Windows keeps an app the user already picked for a type; Kitap then only
+; shows up in "Open with" for it (Settings > Library, startup and keys says so).
+Filename: "{app}\{#AppExe}"; Parameters: "--register {code:DefaultTypes}"; Check: WantsRegistration; Flags: runhidden waituntilterminated; StatusMsg: "Setting up file types..."
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\{#AppExe}"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterOpenWith"
+
+[Code]
+const TypeKeys = 'epub,fb2,mobi,djvu,pdf,txt';
+
+{ "--default=epub,fb2" for the ticked file types, or "" for none. }
+function DefaultTypes(Param: String): String;
+var
+  Keys, Key, Picked: String;
+  Comma: Integer;
+begin
+  Keys := TypeKeys + ',';
+  Picked := '';
+  while Keys <> '' do
+  begin
+    Comma := Pos(',', Keys);
+    Key := Copy(Keys, 1, Comma - 1);
+    Delete(Keys, 1, Comma);
+    if WizardIsTaskSelected('default\' + Key) then
+    begin
+      if Picked <> '' then
+        Picked := Picked + ',';
+      Picked := Picked + Key;
+    end;
+  end;
+  if Picked <> '' then
+    Result := '--default=' + Picked
+  else
+    Result := '';
+end;
+
+function WantsRegistration: Boolean;
+begin
+  Result := WizardIsTaskSelected('openwith') or (DefaultTypes('') <> '');
+end;

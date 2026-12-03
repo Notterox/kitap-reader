@@ -55,9 +55,16 @@ in the air sends that same leaf back.
 
 ## Explorer integration
 
-Settings › *Library, startup and keys* › **Add to Explorer's "Open with" menu** (or `:register`)
-registers the reader for the supported extensions under `HKEY_CURRENT_USER` (no admin rights).
-Windows then lets you pick it as the default app in *Settings › Apps › Default apps*.
+Settings › *Library, startup and keys* › **Open these files with Kitap Reader** has a box for each
+file type (EPUB, FB2, MOBI and AZW, DjVu, PDF, plain text). Ticking one makes Kitap open those files
+on a double-click and adds it to Explorer's "Open with" menu and to Windows' Default apps. All of
+it is stored under `HKEY_CURRENT_USER`, so no admin rights are needed; `:register` adds only the
+"Open with" entries.
+
+Windows does not let an app take over a file type you already picked an app for (PDFs often open in
+Edge, for example). The settings show which app opens each type; for those, **Windows default
+apps…** opens Kitap's page in Windows Settings, where you choose it yourself. **Remove from
+Windows** takes Kitap out of "Open with", Default apps and every file type it claimed.
 
 ## Updates
 

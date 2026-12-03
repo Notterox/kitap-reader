@@ -92,6 +92,8 @@ pub struct App {
     contents_scroll_to: bool,
     settings_open: bool,
     advanced_open: bool,
+    /// Scroll the settings sheet to "Library, startup and keys" once.
+    advanced_scroll: bool,
     help_open: bool,
     controls_until: f64,
     controls_pinned: bool,
@@ -120,6 +122,9 @@ pub struct App {
     update_check: Option<std::sync::mpsc::Receiver<Option<crate::update::Release>>>,
     /// A newer release, and when its notice goes away (unless hovered).
     update: Option<(crate::update::Release, f64)>,
+    /// Which app opens each file type (Windows), read when settings show it.
+    #[cfg(windows)]
+    file_types: Option<Vec<crate::assoc::Status>>,
 }
 
 /// Dev aid: `KITAP_SCRIPT` runs keys / commands after start-up, then
@@ -170,6 +175,7 @@ impl App {
             contents_scroll_to: false,
             settings_open: false,
             advanced_open: false,
+            advanced_scroll: false,
             help_open: false,
             controls_until: 0.0,
             controls_pinned: false,
@@ -194,6 +200,8 @@ impl App {
             debug: DebugHook::from_env(),
             update_check: None,
             update: None,
+            #[cfg(windows)]
+            file_types: None,
         };
         // Scripted dev runs stay offline unless a fake update is asked for.
         let fake_update = std::env::var_os("KITAP_FAKE_UPDATE").is_some();
@@ -773,6 +781,76 @@ impl App {
             Ok(()) => self.info(ctx, "Added to Explorer's “Open with” menu for books and PDFs"),
             Err(e) => self.error(ctx, format!("Could not register file types: {e}")),
         }
+    }
+
+    /// Settings › File types: which files Kitap opens on a double-click.
+    #[cfg(windows)]
+    fn file_types_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::assoc::{self, FILE_TYPES};
+        let statuses = self.file_types.get_or_insert_with(|| FILE_TYPES.iter().map(assoc::status).collect()).clone();
+        ui.add_space(14.0);
+        ui.label(RichText::new("Open these files with Kitap Reader").color(theme::TEXT));
+        ui.add_space(2.0);
+        let mut change = None;
+        for (t, st) in FILE_TYPES.iter().zip(&statuses) {
+            ui.horizontal(|ui| {
+                let mut on = st.wanted || st.opens_with_kitap;
+                if ui.checkbox(&mut on, t.label).changed() {
+                    change = Some((t, on));
+                }
+                let note = match (&st.other_app, st.opens_with_kitap) {
+                    (_, true) => None,
+                    (Some(app), false) if on => Some(format!("Windows still opens them in {app}")),
+                    (Some(app), false) => Some(format!("open in {app}")),
+                    (None, false) if on => Some("Windows still asks which app to use".to_owned()),
+                    (None, false) => None,
+                };
+                if let Some(note) = note {
+                    ui.label(RichText::new(note).small().color(theme::TEXT3));
+                }
+            });
+        }
+        if let Some((t, on)) = change {
+            match assoc::set_default(t, on) {
+                Ok(()) => {
+                    let st = assoc::status(t);
+                    if on && !st.opens_with_kitap {
+                        self.info(ctx, format!("Windows keeps your earlier choice for {} files: pick Kitap Reader in Default apps", t.label));
+                    } else if !on && st.opens_with_kitap {
+                        self.info(ctx, format!("{} files open with Kitap Reader because it was chosen in Windows: change it in Default apps", t.label));
+                    }
+                }
+                Err(e) => self.error(ctx, format!("Could not change file types: {e}")),
+            }
+            self.file_types = None;
+        }
+        let blocked = statuses.iter().any(|s| s.wanted && !s.opens_with_kitap);
+        ui.label(
+            RichText::new(if blocked {
+                "Windows decides for file types you already picked an app for. Choose Kitap Reader there:"
+            } else if crate::assoc::is_registered() {
+                "Kitap is also in Explorer's “Open with” menu for all of these."
+            } else {
+                "Ticking a type also adds Kitap to Explorer's “Open with” menu."
+            })
+            .small()
+            .color(theme::TEXT3),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Windows default apps…").clicked() {
+                if !assoc::is_registered() {
+                    let _ = assoc::register();
+                }
+                assoc::open_default_apps();
+            }
+            if assoc::is_registered() && ui.button("Remove from Windows").on_hover_text("Remove Kitap from “Open with”, Default apps and every file type").clicked() {
+                match assoc::unregister() {
+                    Ok(()) => self.info(ctx, "Kitap Reader no longer opens any files from Explorer"),
+                    Err(e) => self.error(ctx, format!("Could not unregister: {e}")),
+                }
+                self.file_types = None;
+            }
+        });
     }
 
     #[cfg(not(windows))]
@@ -1663,8 +1741,18 @@ impl App {
         ui.add_space(18.0);
 
         let header = if self.advanced_open { "Library, startup and keys  ▾" } else { "Library, startup and keys  ›" };
-        if ui.add(egui::Button::new(header).min_size(vec2(ui.available_width(), 34.0))).clicked() {
+        let header_resp = ui.add(egui::Button::new(header).min_size(vec2(ui.available_width(), 34.0)));
+        if header_resp.clicked() {
             self.advanced_open = !self.advanced_open;
+            self.advanced_scroll = self.advanced_open;
+            #[cfg(windows)]
+            {
+                self.file_types = None;
+            }
+        }
+        // Just opened: bring the section into view (it starts below the fold).
+        if std::mem::take(&mut self.advanced_scroll) {
+            header_resp.scroll_to_me(Some(Align::TOP));
         }
         if self.advanced_open {
             ui.add_space(8.0);
@@ -1692,18 +1780,7 @@ impl App {
                 self.help_open = true;
             }
             #[cfg(windows)]
-            {
-                ui.add_space(4.0);
-                if ui.button("Add to Explorer's “Open with” menu").clicked() {
-                    self.register_associations(&ctx);
-                }
-                if ui.button("Remove from “Open with”").clicked() {
-                    match crate::assoc::unregister() {
-                        Ok(()) => self.info(&ctx, "Removed from the “Open with” menu"),
-                        Err(e) => self.error(&ctx, format!("Could not unregister: {e}")),
-                    }
-                }
-            }
+            self.file_types_ui(ui, &ctx);
             let _ = &ctx;
         }
     }
@@ -1885,6 +1962,9 @@ impl App {
                         }
                     } else if token == "pin" {
                         self.controls_pinned = true;
+                    } else if token == "advanced" {
+                        self.advanced_open = true;
+                        self.advanced_scroll = true;
                     } else if let Some(cmd) = token.strip_prefix(':') {
                         self.run_command(ctx, CmdKind::Command, cmd);
                     } else if let Some(q) = token.strip_prefix('/') {
