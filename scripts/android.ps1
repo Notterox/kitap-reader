@@ -2,7 +2,7 @@
 # Usage: powershell -File scripts\android.ps1 <command> [arg]
 #   emu [avd]      Boot an emulator: medium_phone (default) or medium_tablet; no-op if one runs
 #   build [all]    Rust library (x86_64 for the emulator; `all` adds arm64 for phones) + debug APK
-#   release        Release APK for phones (arm64 + x86_64) to dist\, signed with the debug key
+#   release        Release APK for phones (arm64 only) to dist\, signed with the debug key
 #   install        Install the debug APK on the emulator
 #   run            build + install + launch
 #   launch         Restart the app
@@ -42,9 +42,14 @@ function Start-Emu([string]$avd) {
 }
 
 function Invoke-Build([string]$which, [string]$task = 'assembleDebug') {
-    $targets = @('-t', 'x86_64')
-    if ($which -eq 'all') { $targets += @('-t', 'arm64-v8a') }
+    $targets = switch ($which) {
+        'all'   { @('-t', 'x86_64', '-t', 'arm64-v8a') }
+        'phone' { @('-t', 'arm64-v8a') }
+        default { @('-t', 'x86_64') }
+    }
+    # Start empty, so the APK holds only the ABIs built now.
     $jni = Join-Path $Gradle 'app\src\main\jniLibs'
+    if (Test-Path $jni) { Remove-Item $jni -Recurse -Force }
     Push-Location $Root
     try {
         # The crate is a desktop binary plus a library; Android loads the library as a cdylib.
@@ -60,7 +65,8 @@ function Invoke-Build([string]$which, [string]$task = 'assembleDebug') {
 }
 
 function Invoke-Release {
-    Invoke-Build 'all' 'assembleRelease'
+    # Phones are arm64; x86_64 (emulators) would double the APK.
+    Invoke-Build 'phone' 'assembleRelease'
     $version = (Select-String -Path (Join-Path $Gradle 'app\build.gradle') -Pattern "versionName = '(.+)'").Matches[0].Groups[1].Value
     $dist = Join-Path $Root 'dist'; New-Item -ItemType Directory -Force $dist | Out-Null
     $out = Join-Path $dist "kitap-reader-$version-android.apk"
