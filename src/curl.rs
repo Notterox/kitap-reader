@@ -343,11 +343,6 @@ fn leaf(out: &mut Out, view_planes: &[Plane; 4], front: &[ClippedPrimitive], bac
     if flap.len() >= 3 {
         // A single page vanishes behind the spine at the end of the turn.
         let fade = if two { 1.0 } else { 1.0 - ((s - 0.8) / 0.2).clamp(0.0, 1.0) };
-        let reach = flap.iter().map(|v| corner_side.dist(v.pos)).fold(1.0, f32::max);
-        let flap_shadow = |dist: f32| {
-            let k = (dist / reach).clamp(0.0, 1.0);
-            Color32::from_black_alpha(((8.0 + 30.0 * (1.0 - k)) * fade) as u8)
-        };
         // Soft shadow of the flap on the page below it.
         let mut drop = flap.clone();
         for v in &mut drop {
@@ -379,14 +374,27 @@ fn leaf(out: &mut Out, view_planes: &[Plane; 4], front: &[ClippedPrimitive], bac
             out.prims(front, &planes, &reflect, 0.06 * fade);
         }
 
-        // Shading: darker near the fold, where the paper curves away...
-        let mut shade = solid(turning, &[corner_side]);
-        for v in &mut shade {
-            let dist = corner_side.dist(v.pos);
-            v.pos = reflect(v.pos);
-            v.color = flap_shadow(dist);
+        // Shading near the fold only, where the paper curves away; the rest
+        // of the back is the same paper as the page. Colours blend between a
+        // polygon's corners, so the falloff is drawn as strips along the fold
+        // (one polygon over the whole flap greyed all of it).
+        let band = (0.16 * w).max(12.0);
+        let alpha_at = |dist: f32| {
+            let k = 1.0 - (dist / band).clamp(0.0, 1.0);
+            34.0 * k * k * fade
+        };
+        for (a, b) in [(0.0, 0.25), (0.25, 0.5), (0.5, 1.0)] {
+            let (da, db) = (a * band, b * band);
+            let near = Plane { n, c: corner_side.c + da };
+            let far = Plane { n: -n, c: -(corner_side.c + db) };
+            let mut strip = solid(turning, &[near, far]);
+            for v in &mut strip {
+                let dist = corner_side.dist(v.pos);
+                v.pos = reflect(v.pos);
+                v.color = Color32::from_black_alpha(alpha_at(dist) as u8);
+            }
+            out.poly(TextureId::default(), &strip);
         }
-        out.poly(TextureId::default(), &shade);
         // ...with a thin light edge where it catches the light (keeps the
         // fold visible on a dark page too).
         let edge = 2.0 + 0.02 * w;
