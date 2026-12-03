@@ -20,6 +20,8 @@ android {
     buildTypes {
         release {
             minifyEnabled = false
+            // Signed with the local debug key: for installing by hand, not for a store.
+            signingConfig = signingConfigs.debug
         }
     }
 

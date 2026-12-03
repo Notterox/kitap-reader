@@ -2,6 +2,7 @@
 # Usage: powershell -File scripts\android.ps1 <command> [arg]
 #   emu [avd]      Boot an emulator: medium_phone (default) or medium_tablet; no-op if one runs
 #   build [all]    Rust library (x86_64 for the emulator; `all` adds arm64 for phones) + debug APK
+#   release        Release APK for phones (arm64 + x86_64) to dist\, signed with the debug key
 #   install        Install the debug APK on the emulator
 #   run            build + install + launch
 #   launch         Restart the app
@@ -40,7 +41,7 @@ function Start-Emu([string]$avd) {
     if (Test-Booted) { 'Emulator booted.' } else { throw "Emulator did not boot; see $env:ANDROID_USER_HOME\$avd\emulator.log" }
 }
 
-function Invoke-Build([string]$which) {
+function Invoke-Build([string]$which, [string]$task = 'assembleDebug') {
     $targets = @('-t', 'x86_64')
     if ($which -eq 'all') { $targets += @('-t', 'arm64-v8a') }
     $jni = Join-Path $Gradle 'app\src\main\jniLibs'
@@ -53,9 +54,18 @@ function Invoke-Build([string]$which) {
         Get-ChildItem $jni -Recurse -File -Filter *.so | Where-Object Name -ne 'libkitap_reader.so' | Remove-Item
     } finally { Pop-Location }
     Push-Location $Gradle
-    try { & .\gradlew.bat :app:assembleDebug -q; if ($LASTEXITCODE) { throw "Gradle build failed ($LASTEXITCODE)" } }
+    try { & .\gradlew.bat ":app:$task" -q; if ($LASTEXITCODE) { throw "Gradle build failed ($LASTEXITCODE)" } }
     finally { Pop-Location }
-    "Built $apk"
+    if ($task -eq 'assembleDebug') { "Built $apk" }
+}
+
+function Invoke-Release {
+    Invoke-Build 'all' 'assembleRelease'
+    $version = (Select-String -Path (Join-Path $Gradle 'app\build.gradle') -Pattern "versionName = '(.+)'").Matches[0].Groups[1].Value
+    $dist = Join-Path $Root 'dist'; New-Item -ItemType Directory -Force $dist | Out-Null
+    $out = Join-Path $dist "kitap-reader-$version-android.apk"
+    Copy-Item (Join-Path $Gradle 'app\build\outputs\apk\release\app-release.apk') $out -Force
+    "Built $out ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB)"
 }
 
 function Install-Apk {
@@ -85,6 +95,7 @@ function Get-Shot([string]$name) {
 switch ($Cmd) {
     'emu'     { Start-Emu $Arg }
     'build'   { Invoke-Build $Arg }
+    'release' { Invoke-Release }
     'install' { Install-Apk }
     'run'     { Start-Emu; Invoke-Build $Arg; Install-Apk | Out-Null; & $adb logcat -c; Invoke-Launch }
     'launch'  { & $adb shell am force-stop $Pkg; & $adb logcat -c; Invoke-Launch }
@@ -98,5 +109,5 @@ switch ($Cmd) {
     'log'     { $p = (& $adb shell pidof $Pkg); if ($p) { & $adb logcat -d --pid=$p | Select-Object -Last 80 } else { 'App not running.'; & $adb logcat -d -s kitap:* RustStdoutStderr:* AndroidRuntime:* | Select-Object -Last 40 } }
     'crash'   { & $adb logcat -d -b crash }
     'stop'    { & $adb emu kill }
-    default   { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 12 | ForEach-Object { $_ -replace '^# ?', '' } }
+    default   { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 13 | ForEach-Object { $_ -replace '^# ?', '' } }
 }
