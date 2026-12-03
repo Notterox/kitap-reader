@@ -60,6 +60,10 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     assoc::migrate();
 
+    // After an update: remove what it left behind and reopen the book that was open.
+    update::clean_up();
+    let initial = initial.or_else(update::take_resume);
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(config::APP_NAME)
         .with_app_id("kitap-reader")

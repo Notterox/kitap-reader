@@ -122,6 +122,12 @@ pub struct App {
     update_check: Option<std::sync::mpsc::Receiver<Option<crate::update::Release>>>,
     /// A newer release, and when its notice goes away (unless hovered).
     update: Option<(crate::update::Release, f64)>,
+    /// Download of the update, after the user clicked Update.
+    update_job: Option<crate::update::Progress>,
+    /// How this copy updates itself (looked up when a release is found).
+    update_kind: Option<crate::update::Install>,
+    /// Stage the notice last showed (0 found, 1 downloading, 2 ready, 3 failed).
+    update_phase: u8,
     /// Which app opens each file type (Windows), read when settings show it.
     #[cfg(windows)]
     file_types: Option<Vec<crate::assoc::Status>>,
@@ -200,6 +206,9 @@ impl App {
             debug: DebugHook::from_env(),
             update_check: None,
             update: None,
+            update_job: None,
+            update_kind: None,
+            update_phase: 0,
             #[cfg(windows)]
             file_types: None,
         };
@@ -1795,57 +1804,165 @@ impl App {
         }
     }
 
-    /// A small card in the bottom-right corner: a newer version is out, with a
-    /// link to its release page. It fades out on its own, stays while the mouse
-    /// is on it, and × closes it until the next start.
+    /// A small card in the bottom-right corner. "Version X is out" fades out
+    /// on its own (it stays while the mouse is on it); after **Update** it
+    /// shows the download, then **Restart to update**. × hides it until the
+    /// next start; a download keeps going and the card comes back when it is
+    /// ready.
     fn update_notice(&mut self, ctx: &egui::Context, now: f64, bottom_gap: f32) {
+        use crate::update::{self, Download, Install};
         let Some((release, until)) = self.update.clone() else { return };
+        let job = self.update_job.as_ref().map(|p| p.lock().map(|d| d.clone()).unwrap_or(Download::Failed("lost track of the download".into())));
+        let phase = match &job {
+            None => 0,
+            Some(Download::Running { .. }) => 1,
+            Some(Download::Ready(_)) => 2,
+            Some(Download::Failed(_)) => 3,
+        };
+        let mut until = until;
+        if phase != self.update_phase {
+            self.update_phase = phase;
+            // Finished (or failed) while hidden: show it again.
+            if phase >= 2 {
+                until = f64::INFINITY;
+            }
+        }
         let visible = ctx.animate_bool_with_time(Id::unique("update-notice"), now < until, 0.35);
-        if visible <= 0.0 && now >= until {
-            self.update = None;
+        if visible <= 0.0 && now >= until && phase != 1 {
+            if phase == 0 {
+                self.update = None;
+            } else if let Some(u) = &mut self.update {
+                u.1 = until;
+            }
             return;
         }
-        if now < until {
+        if phase == 1 {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if now < until && until.is_finite() {
             ctx.request_repaint_after(Duration::from_secs_f64(until - now + 0.05));
         }
-        let screen = ctx.content_rect();
-        let mut close = false;
+        let kind = self.update_kind.get_or_insert_with(update::install_kind).clone();
+        let card = Color32::from_rgb(0x1F, 0x1F, 0x1F);
+        let primary = |ui: &mut egui::Ui, text: &str| filled_pill(ui, text, fonts::ui_strong(), 30.0, [theme::TEXT, Color32::from_rgb(0xF6, 0xF5, 0xF3)], theme::BG, card);
+        enum Act {
+            None,
+            Close,
+            Start,
+            Restart(std::path::PathBuf),
+            Page,
+        }
+        let mut act = Act::None;
         let mut hovered = false;
         egui::Area::new(Id::unique("update-notice-area"))
             .order(Order::Foreground)
             .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -bottom_gap))
-            .constrain_to(screen)
+            .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
                 ui.set_opacity(visible);
                 let r = overlay_frame(12).inner_margin(Margin { left: 16, right: 8, top: 10, bottom: 10 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(format!("{APP_NAME} {} is out", release.version)).color(theme::TEXT));
-                            ui.label(RichText::new(format!("You have {}", crate::update::current_version())).small().color(theme::TEXT3));
+                            let (title, detail) = match &job {
+                                None => (format!("{APP_NAME} {} is out", release.version), format!("You have {}", update::current_version())),
+                                Some(Download::Running { got, total }) => {
+                                    let mb = |b: u64| b as f64 / 1_048_576.0;
+                                    let detail = match total {
+                                        _ if *got == 0 => "Starting…".to_owned(),
+                                        Some(t) => format!("{:.1} of {:.1} MB", mb(*got), mb(*t)),
+                                        None => format!("{:.1} MB", mb(*got)),
+                                    };
+                                    (format!("Downloading {APP_NAME} {}", release.version), detail)
+                                }
+                                Some(Download::Ready(_)) => (format!("{APP_NAME} {} is ready", release.version), "Kitap restarts to finish the update".to_owned()),
+                                Some(Download::Failed(e)) => ("Couldn't update".to_owned(), e.chars().take(70).collect()),
+                            };
+                            ui.label(RichText::new(title).color(theme::TEXT));
+                            ui.label(RichText::new(detail).small().color(theme::TEXT3));
+                            if let Some(Download::Running { got, total: Some(t) }) = &job {
+                                let frac = (*got as f32 / (*t).max(1) as f32).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(frac).desired_width(190.0).desired_height(4.0).fill(theme::TEXT2));
+                            }
                         });
                         ui.add_space(12.0);
-                        if filled_pill(ui, "Download", fonts::ui_strong(), 30.0, [theme::TEXT, Color32::from_rgb(0xF6, 0xF5, 0xF3)], theme::BG, Color32::from_rgb(0x1F, 0x1F, 0x1F))
-                            .on_hover_text(&release.url)
-                            .clicked()
-                        {
-                            ctx.open_url(egui::OpenUrl::new_tab(&release.url));
-                            close = true;
+                        match &job {
+                            None if kind == Install::Manual => {
+                                if primary(ui, "Download").on_hover_text(&release.url).clicked() {
+                                    act = Act::Page;
+                                }
+                            }
+                            None => {
+                                if primary(ui, "Update").on_hover_text("Download and install it; Kitap asks before restarting").clicked() {
+                                    act = Act::Start;
+                                }
+                            }
+                            Some(Download::Running { .. }) => {}
+                            Some(Download::Ready(path)) => {
+                                if primary(ui, "Restart to update").clicked() {
+                                    act = Act::Restart(path.clone());
+                                }
+                            }
+                            Some(Download::Failed(_)) => {
+                                if primary(ui, "Download page").on_hover_text(&release.url).clicked() {
+                                    act = Act::Page;
+                                }
+                            }
                         }
-                        if small_text_button(ui, "×", 18.0, "Close").clicked() {
-                            close = true;
+                        let tip = if phase == 1 { "Hide (the download goes on)" } else { "Close" };
+                        if small_text_button(ui, "×", 18.0, tip).clicked() {
+                            act = Act::Close;
                         }
                     });
+                    if job.is_none() && ui.add(egui::Label::new(RichText::new("What's new").small().color(theme::TEXT2).underline()).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act = Act::Page;
+                    }
                 });
                 hovered = r.response.contains_pointer() || ui.rect_contains_pointer(r.response.rect);
             });
-        if let Some(u) = &mut self.update {
-            if close {
-                u.1 = now.min(u.1);
-            } else if hovered && now < u.1 {
-                // Keep it while the mouse is on it.
-                u.1 = u.1.max(now + 3.0);
+        // Dev hook: KITAP_AUTO_UPDATE=1 clicks Update, then Restart to update.
+        if matches!(act, Act::None) && std::env::var_os("KITAP_AUTO_UPDATE").is_some() {
+            act = match &job {
+                None if kind != Install::Manual => Act::Start,
+                Some(Download::Ready(path)) => Act::Restart(path.clone()),
+                _ => Act::None,
+            };
+        }
+        match act {
+            Act::None => {
+                if hovered && now < until && until.is_finite() {
+                    // Keep it while the mouse is on it.
+                    until = until.max(now + 3.0);
+                }
             }
+            Act::Close => until = now.min(until),
+            Act::Page => {
+                ctx.open_url(egui::OpenUrl::new_tab(&release.url));
+                until = now.min(until);
+            }
+            Act::Start => {
+                self.update_job = Some(update::download(&release, &kind, ctx.clone()));
+                until = f64::INFINITY;
+            }
+            Act::Restart(path) => {
+                // Save everything first: a portable copy starts the new exe
+                // right away.
+                self.save_window();
+                self.save_position();
+                self.library.save();
+                self.settings.save();
+                self.saved_settings = self.settings.clone();
+                update::save_resume(self.doc.as_ref().map(|d| d.path.as_path()));
+                match update::apply(&kind, &path) {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        update::save_resume(None);
+                        self.update_job = Some(std::sync::Arc::new(std::sync::Mutex::new(Download::Failed(e))));
+                    }
+                }
+            }
+        }
+        if let Some(u) = &mut self.update {
+            u.1 = until;
         }
     }
 

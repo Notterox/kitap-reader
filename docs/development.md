@@ -41,6 +41,12 @@ page with its text boxes outlined in red).
 - `KITAP_FAKE_UPDATE=0.9.0` shows the update notice for that version without asking GitHub
   (scripted runs with `KITAP_SCRIPT` skip the real check). `KITAP_TEST_UPDATE=owner/repo cargo test
   live_update_check -- --nocapture` asks GitHub for a repository's latest release.
+- `KITAP_FAKE_VERSION=0.1.0` makes the app think it is that version, so it offers the latest real
+  release; with `KITAP_AUTO_UPDATE=1` it also clicks Update and Restart to update by itself.
+  Try it on a copy of the exe in a scratch folder: a portable copy replaces itself.
+  `KITAP_TEST_DOWNLOAD=v0.1.2 cargo test --release live_download -- --nocapture` downloads and
+  checks a release's setup and exe; `KITAP_TEST_INSTALLED=<install folder> cargo test
+  installed_copy_is_recognised` checks that an installed copy would update through the setup.
 - `KITAP_CURL_AT=0.4` freezes page turns at that point of their animation, and
   `KITAP_CURL_DRAG=0.3,0.7` holds the turning corner at that spot (fractions of the page),
   for screenshots of the page curl.

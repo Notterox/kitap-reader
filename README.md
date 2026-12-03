@@ -19,7 +19,7 @@ From the [latest release](../../releases/latest), for 64-bit Windows 10 or 11:
 - `kitap-reader-<version>-setup.exe` installs Kitap for your user account (no admin rights), adds it to the Start menu and Explorer's "Open with" menu, and lets you pick the file types it opens on a double-click.
 - `kitap-reader.exe` is the same app without an installer: put it anywhere and run it. Pick its file types in Settings › *Library, startup and keys* › *Open these files with Kitap Reader*.
 
-When the app starts it asks GitHub whether a newer version is out and, if so, shows a small notice with a download link. Turn this off in Settings › *Library, startup and keys*.
+When the app starts it asks GitHub whether a newer version is out and, if so, shows a small notice. **Update** downloads it in the background and **Restart to update** installs it, keeping your settings and reopening your book. Turn the check off in Settings › *Library, startup and keys*.
 
 ## Keys
 

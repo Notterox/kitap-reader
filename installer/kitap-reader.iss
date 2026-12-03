@@ -70,6 +70,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; shows up in "Open with" for it (Settings > Library, startup and keys says so).
 Filename: "{app}\{#AppExe}"; Parameters: "--register {code:DefaultTypes}"; Check: WantsRegistration; Flags: runhidden waituntilterminated; StatusMsg: "Setting up file types..."
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; An update started from the app (/SILENT /update=1) opens the new version.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
 
 [UninstallRun]
 Filename: "{app}\{#AppExe}"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterOpenWith"
@@ -106,4 +108,10 @@ end;
 function WantsRegistration: Boolean;
 begin
   Result := WizardIsTaskSelected('openwith') or (DefaultTypes('') <> '');
+end;
+
+{ Started by Kitap's own updater: kitap-reader-x-setup.exe /SILENT /update=1 }
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:update|0}') = '1';
 end;

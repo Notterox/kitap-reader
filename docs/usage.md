@@ -72,9 +72,20 @@ Windows** takes Kitap out of "Open with", Default apps and every file type it cl
 ## Updates
 
 When the app starts it asks GitHub for the latest release of Kitap Reader. If it is newer than the
-one you run, a notice in the bottom-right corner links to its download page; it fades out after a
-few seconds, or click × to close it. The request carries only the app's name and version. Turn it
-off with Settings › *Library, startup and keys* › **Check for updates when the app starts**.
+one you run, a notice appears in the bottom-right corner; it fades out after a few seconds, or
+click × to close it. The request carries only the app's name and version. Turn it off with
+Settings › *Library, startup and keys* › **Check for updates when the app starts**.
+
+**Update** downloads the new version in the background (× hides the notice, the download goes on)
+and checks it against the release's `SHA256SUMS.txt`. **Restart to update** then installs it:
+
+- Installed with the setup: the new setup runs on its own, showing only a progress bar, with the
+  choices you made when installing (folder, file types). Kitap opens again when it's done.
+- Run as a bare `kitap-reader.exe`: the new exe is downloaded next to it and the two are swapped
+  (the old one is kept as `kitap-reader.exe.old` until the next start).
+- Elsewhere (a folder Kitap can't write to): the notice links to the download page instead.
+
+Your settings and library stay as they are, and the book you had open is reopened.
 
 ## Where things are stored
 
