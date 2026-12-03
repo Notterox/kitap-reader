@@ -132,9 +132,56 @@ impl PdfService {
     }
 }
 
+/// An open fixed-layout document: a PDF, or a DjVu scan shown the same way.
+enum Doc {
+    Pdf(Pdf),
+    Djvu(crate::djvu::Djvu),
+}
+
+impl Doc {
+    fn open(path: &Path) -> Result<Doc, String> {
+        let data = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+        if crate::djvu::is_djvu(&data) {
+            return crate::djvu::Djvu::open(&data).map(Doc::Djvu);
+        }
+        Pdf::new(data).map(Doc::Pdf).map_err(|e| match e {
+            LoadPdfError::Decryption(_) => "this PDF is password protected".to_string(),
+            _ => "cannot open PDF: the file is damaged or not a PDF".to_string(),
+        })
+    }
+
+    fn info(&self) -> DocInfo {
+        match self {
+            Doc::Pdf(pdf) => doc_info(pdf),
+            Doc::Djvu(d) => d.info(),
+        }
+    }
+
+    fn render(&self, page: usize, width_px: u32, settings: &InterpreterSettings) -> Option<(usize, usize, Vec<u8>)> {
+        match self {
+            Doc::Pdf(pdf) => render_page(pdf, page, width_px, settings),
+            Doc::Djvu(d) => d.render(page, width_px, MAX_TEXTURE_PX),
+        }
+    }
+
+    fn page_count(&self) -> usize {
+        match self {
+            Doc::Pdf(pdf) => pdf.pages().len(),
+            Doc::Djvu(d) => d.page_count(),
+        }
+    }
+
+    fn chars(&self, page: usize, settings: &InterpreterSettings) -> Vec<PdfChar> {
+        match self {
+            Doc::Pdf(pdf) => pdf.pages().get(page).map(|p| page_chars(p, settings)).unwrap_or_default(),
+            Doc::Djvu(d) => d.page_chars(page),
+        }
+    }
+}
+
 fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
     let settings = InterpreterSettings::default();
-    let mut doc: Option<(u64, Pdf)> = None;
+    let mut doc: Option<(u64, Doc)> = None;
     let mut queue: VecDeque<Req> = VecDeque::new();
 
     loop {
@@ -156,16 +203,10 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
         match req {
             Req::Open { id, path, reply } => {
                 doc = None;
-                let opened = std::fs::read(&path).map_err(|e| format!("cannot read PDF: {e}")).and_then(|data| {
-                    Pdf::new(data).map_err(|e| match e {
-                        LoadPdfError::Decryption(_) => "this PDF is password protected".to_string(),
-                        _ => "cannot open PDF: the file is damaged or not a PDF".to_string(),
-                    })
-                });
-                match opened {
-                    Ok(pdf) => {
-                        let info = doc_info(&pdf);
-                        doc = Some((id, pdf));
+                match Doc::open(&path) {
+                    Ok(d) => {
+                        let info = d.info();
+                        doc = Some((id, d));
                         let _ = reply.send(Ok(info));
                     }
                     Err(e) => {
@@ -186,7 +227,7 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
                         continue;
                     }
                 }
-                match render_page(pdf, page, width_px, &settings) {
+                match pdf.render(page, width_px, &settings) {
                     Some((w, h, mut rgba)) => {
                         filter.apply(&mut rgba);
                         let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
@@ -201,7 +242,8 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
             }
             Req::Cover { id, out } => {
                 let Some((_, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
-                let result = render_page(pdf, 0, crate::covers::WIDTH, &settings)
+                let result = pdf
+                    .render(0, crate::covers::WIDTH, &settings)
                     .ok_or_else(|| "cannot render page 1".to_string())
                     .and_then(|(w, h, rgba)| crate::covers::save_rgba(&rgba, w as u32, h as u32, &out));
                 if let Err(e) = result {
@@ -210,7 +252,7 @@ fn worker(rx: Receiver<Req>, tx: Sender<Resp>, ctx: egui::Context) {
             }
             Req::Text { id, page } => {
                 let Some((_, pdf)) = doc.as_ref().filter(|(d, _)| *d == id) else { continue };
-                let chars = pdf.pages().get(page).map(|p| page_chars(p, &settings)).unwrap_or_default();
+                let chars = pdf.chars(page, &settings);
                 let _ = tx.send(Resp::Text { id, page, chars });
                 ctx.request_repaint();
             }
@@ -502,15 +544,15 @@ fn closest_in_line(chars: &[PdfChar], start: usize, x: f32) -> usize {
 
 /// Case-insensitive search over the pages' text layers; line breaks match
 /// spaces. Each hit's boxes are merged per line.
-fn search(pdf: &Pdf, query: &str, settings: &InterpreterSettings) -> Vec<SearchHit> {
+fn search(doc: &Doc, query: &str, settings: &InterpreterSettings) -> Vec<SearchHit> {
     let fold = |c: char| if c == '\n' { ' ' } else { c.to_lowercase().next().unwrap_or(c) };
     let needle: Vec<char> = query.chars().map(fold).collect();
     if needle.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
-    for (i, page) in pdf.pages().iter().enumerate() {
-        let chars = page_chars(page, settings);
+    for i in 0..doc.page_count() {
+        let chars = doc.chars(i, settings);
         let hay: Vec<char> = chars.iter().map(|c| fold(c.c)).collect();
         let mut start = 0;
         while start + needle.len() <= hay.len() {

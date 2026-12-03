@@ -228,7 +228,7 @@ impl App {
         let saved = self.library.get(&path).map(|r| r.position).unwrap_or_default();
 
         let opened = match format {
-            Format::Pdf => {
+            Format::Pdf | Format::Djvu => {
                 let service = self.pdf.get_or_insert_with(|| PdfService::start(ctx.clone()));
                 service.open(&path).map(|(id, info)| {
                     let title = info.title.clone().unwrap_or_else(|| stem(&path));

@@ -116,6 +116,8 @@ impl TextBook {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Pdf,
+    /// Scanned pages, shown by the PDF view.
+    Djvu,
     Epub,
     Fb2,
     Fb2Zip,
@@ -130,6 +132,7 @@ impl Format {
         let ext = path.extension()?.to_string_lossy().to_lowercase();
         Some(match ext.as_str() {
             "pdf" => Format::Pdf,
+            "djvu" | "djv" => Format::Djvu,
             "epub" => Format::Epub,
             "fb2" => Format::Fb2,
             "fbz" => Format::Fb2Zip,
@@ -144,6 +147,7 @@ impl Format {
     pub fn label(self) -> &'static str {
         match self {
             Format::Pdf => "PDF",
+            Format::Djvu => "DjVu",
             Format::Epub => "EPUB",
             Format::Fb2 | Format::Fb2Zip => "FB2",
             Format::Mobi => "MOBI",
@@ -153,7 +157,7 @@ impl Format {
     }
 
     pub const EXTENSIONS: &'static [&'static str] =
-        &["pdf", "epub", "fb2", "fbz", "zip", "mobi", "azw", "azw3", "prc", "html", "htm", "xhtml", "txt"];
+        &["pdf", "djvu", "djv", "epub", "fb2", "fbz", "zip", "mobi", "azw", "azw3", "prc", "html", "htm", "xhtml", "txt"];
 }
 
 pub fn load_text_book(path: &Path, format: Format) -> Result<TextBook> {
@@ -168,7 +172,7 @@ pub fn load_text_book(path: &Path, format: Format) -> Result<TextBook> {
             html::load_standalone(&text, dir.as_deref())
         }
         Format::Txt => txt::load(&std::fs::read(path)?),
-        Format::Pdf => bail!("PDF is not a reflowable format"),
+        Format::Pdf | Format::Djvu => bail!("{} is not a reflowable format", format.label()),
     };
     if book.title.trim().is_empty() {
         book.title = path

@@ -11,7 +11,7 @@ const PROG_ID: &str = "KitapReader.Document";
 /// Registration left by the app under its old name, "Book Reader".
 const OLD_PROG_ID: &str = "BookReader.Document";
 const OLD_EXE: &str = "book-reader.exe";
-const EXTENSIONS: &[&str] = &[".pdf", ".epub", ".fb2", ".fbz", ".mobi", ".azw", ".azw3", ".prc", ".txt"];
+const EXTENSIONS: &[&str] = &[".pdf", ".djvu", ".djv", ".epub", ".fb2", ".fbz", ".mobi", ".azw", ".azw3", ".prc", ".txt"];
 
 fn notify_shell() {
     use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
